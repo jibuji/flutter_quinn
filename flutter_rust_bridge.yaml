@@ -1,0 +1,6 @@
+# Flutter Rust Bridge Configuration (v2 syntax)
+
+rust_input: crate::api
+rust_root: .
+dart_output: lib/src/generated
+c_output: target/rust_quinn.h
