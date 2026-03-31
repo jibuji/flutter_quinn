@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use flutter_rust_bridge::frb;
+use flutter_rust_bridge::StreamSink;
 use quinn::{
     Connection, Endpoint, RecvStream, SendStream,
     VarInt,
@@ -18,6 +19,8 @@ pub struct QuinnEndpoint {
     pub(crate) inner: Endpoint,
     #[frb(ignore)]
     pub(crate) accept_receiver: Option<Arc<Mutex<mpsc::Receiver<Connection>>>>,
+    #[frb(ignore)]
+    pub(crate) backpressure_receiver: Option<Arc<Mutex<Option<mpsc::Receiver<String>>>>>,
 }
 
 #[frb(opaque)]
@@ -95,6 +98,9 @@ pub async fn create_quinn_server_endpoint(
     let (tx, rx) = mpsc::channel::<Connection>(32);
     let accept_receiver = Arc::new(Mutex::new(rx));
 
+    // Create a separate channel to emit backpressure errors to stream consumers
+    let (backpressure_tx, mut backpressure_rx) = mpsc::channel::<String>(32);
+
     let accept_endpoint = endpoint.clone();
     tokio::spawn(async move {
         loop {
@@ -102,11 +108,14 @@ pub async fn create_quinn_server_endpoint(
                 Some(conn) => {
                     match conn.await {
                         Ok(new_conn) => {
-                            // Use try_send to avoid blocking - drop connection if channel full
+                            // Use try_send to avoid blocking the accept loop
+                            // If channel is full, we emit a backpressure error instead of silent drop
                             match tx.try_send(new_conn) {
                                 Ok(_) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
-                                    tracing::warn!("Accept queue full (32 connections pending), dropping new connection");
+                                    // Emit backpressure error so stream consumers know a connection was dropped
+                                    let _ = backpressure_tx.send("Connection dropped due to backpressure (channel full)".to_string()).await;
+                                    tracing::warn!("Accept queue full (32 connections pending), emitting backpressure error");
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                     tracing::debug!("Accept channel closed");
@@ -127,9 +136,13 @@ pub async fn create_quinn_server_endpoint(
         }
     });
 
+    // Store backpressure receiver in endpoint for use by create_connection_stream
+    let backpressure_receiver = Arc::new(Mutex::new(Some(backpressure_rx)));
+
     Ok(QuinnEndpoint {
         inner: endpoint,
         accept_receiver: Some(accept_receiver),
+        backpressure_receiver: Some(backpressure_receiver),
     })
 }
 
@@ -158,6 +171,69 @@ pub async fn accept_connection(
             }
         }
         None => {
+            bail!("No accept channel configured for this endpoint (client endpoints don't accept connections)");
+        }
+    }
+}
+
+/// Create a Stream that emits incoming connections
+/// This provides a reactive alternative to polling with accept_connection()
+///
+/// The stream will:
+/// - Emit each new connection as it's accepted
+/// - Emit an error when a connection is dropped due to backpressure (channel full)
+/// - Complete when the endpoint is closed
+#[frb]
+pub fn create_connection_stream(
+    endpoint: QuinnEndpoint,
+    sink: StreamSink<QuinnConnection>,
+) -> Result<()> {
+    let receiver_opt = endpoint.accept_receiver.clone();
+    let backpressure_opt = endpoint.backpressure_receiver.clone();
+
+    match (receiver_opt, backpressure_opt) {
+        (Some(receiver), Some(backpressure)) => {
+            tokio::spawn(async move {
+                let mut rx = receiver.lock().await;
+                let mut backpressure_guard = backpressure.lock().await;
+                let backpressure_rx = backpressure_guard.take();
+                let mut sink = sink;
+
+                // Use tokio::select! in a loop to handle both connections and backpressure
+                loop {
+                    tokio::select! {
+                        // Primary: forward connections to stream
+                        conn = rx.recv() => {
+                            match conn {
+                                Some(new_conn) => {
+                                    if let Err(e) = sink.add(QuinnConnection { inner: new_conn }) {
+                                        tracing::debug!("Stream consumer dropped: {}", e);
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    let _ = sink.done();
+                                    break;
+                                }
+                            }
+                        }
+                        // Secondary: emit backpressure errors (non-blocking)
+                        Some(error_msg) = async {
+                            if let Some(ref mut rx) = backpressure_rx {
+                                rx.recv().await
+                            } else {
+                                None
+                            }
+                        } => {
+                            // Emit error for dropped connection (but continue processing)
+                            let _ = sink.error(anyhow::anyhow!("{}", error_msg));
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+        _ => {
             bail!("No accept channel configured for this endpoint (client endpoints don't accept connections)");
         }
     }
@@ -202,6 +278,7 @@ pub async fn create_quinn_client_endpoint() -> Result<QuinnEndpoint> {
     Ok(QuinnEndpoint {
         inner: endpoint,
         accept_receiver: None,
+        backpressure_receiver: None,
     })
 }
 
