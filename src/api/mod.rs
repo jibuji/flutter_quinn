@@ -370,6 +370,8 @@ pub async fn open_unidirectional_stream(
 }
 
 /// Accept a bidirectional stream (SERVER SIDE)
+/// Returns Ok(Some(...)) if stream accepted, Ok(None) on timeout, Err on failures
+/// This distinguishes timeout from actual errors so caller can handle appropriately
 #[frb]
 pub async fn accept_bidirectional_stream(
     connection: QuinnConnection,
@@ -386,12 +388,16 @@ pub async fn accept_bidirectional_stream(
             QuinnSendStream { inner: send },
             QuinnRecvStream { inner: recv },
         ))),
-        Ok(Err(_)) => Ok(None),
-        Err(_) => Ok(None),
+        Ok(Err(e)) => {
+            // Actual stream acceptance error - propagate it
+            bail!("Failed to accept bidirectional stream: {}", e)
+        }
+        Err(_) => Ok(None), // Timeout - no stream available within time window
     }
 }
 
 /// Accept a unidirectional stream (SERVER SIDE)
+/// Returns Ok(Some(...)) if stream accepted, Ok(None) on timeout, Err on failures
 #[frb]
 pub async fn accept_unidirectional_stream(
     connection: QuinnConnection,
@@ -407,8 +413,11 @@ pub async fn accept_unidirectional_stream(
             connection,
             QuinnRecvStream { inner: recv },
         ))),
-        Ok(Err(_)) => Ok(None),
-        Err(_) => Ok(None),
+        Ok(Err(e)) => {
+            // Actual stream acceptance error - propagate it
+            bail!("Failed to accept unidirectional stream: {}", e)
+        }
+        Err(_) => Ok(None), // Timeout - no stream available within time window
     }
 }
 
@@ -449,6 +458,8 @@ pub async fn finish_stream(mut stream: QuinnSendStream) -> Result<()> {
 }
 
 /// Read data from a receive stream
+/// Returns (stream, Option<data>) - None indicates stream ended cleanly
+/// Errors are propagated so caller can distinguish EOF from failures
 #[frb]
 pub async fn read_from_stream(
     mut stream: QuinnRecvStream,
@@ -461,8 +472,11 @@ pub async fn read_from_stream(
             buf.truncate(n);
             Ok((stream, Some(buf)))
         }
-        Ok(None) => Ok((stream, None)),
-        Err(_) => Ok((stream, None)),
+        Ok(None) => Ok((stream, None)), // Clean EOF
+        Err(e) => {
+            // Propagate actual error - don't swallow connection failures
+            Err(e).context("Failed to read from stream")
+        }
     }
 }
 
