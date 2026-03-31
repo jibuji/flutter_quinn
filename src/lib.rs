@@ -238,4 +238,217 @@ mod tests {
         let accepted3 = api::accept_connection_internal(&server_endpoint, 5000).await.unwrap();
         assert!(accepted3.is_some(), "Third accept should return a connection");
     }
+
+    // ========================================================================
+    // Certificate & Config Unit Tests
+    // ========================================================================
+
+    #[test]
+    fn test_cert_generate_valid_der_format() {
+        let (cert, key) = api::generate_self_signed_cert("test.example.com".to_string()).unwrap();
+        // DER format starts with 0x30 (SEQUENCE tag)
+        assert_eq!(cert[0], 0x30, "Certificate should be DER format");
+        assert_eq!(key[0], 0x30, "Key should be DER format");
+        assert!(!cert.is_empty(), "Certificate should not be empty");
+        assert!(!key.is_empty(), "Key should not be empty");
+    }
+
+    #[test]
+    fn test_cert_generate_empty_cn() {
+        let result = api::generate_self_signed_cert("".to_string());
+        assert!(result.is_ok(), "Empty CN should succeed");
+    }
+
+    #[test]
+    fn test_cert_generate_special_chars_cn() {
+        let result = api::generate_self_signed_cert("test-device-*.example.com".to_string());
+        assert!(result.is_ok(), "Special chars in CN should succeed");
+    }
+
+    #[tokio::test]
+    async fn test_server_config_valid_cert() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
+        let result = api::create_quinn_server_config(cert, key).await;
+        assert!(result.is_ok(), "Valid cert/key should create config");
+    }
+
+    #[tokio::test]
+    async fn test_server_config_empty_cert() {
+        let result = api::create_quinn_server_config(vec![], vec![]).await;
+        assert!(result.is_err(), "Empty cert/key should fail");
+    }
+
+    // ========================================================================
+    // Server Endpoint Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_server_endpoint_valid_address() {
+        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert, key).await.unwrap();
+        let result = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await;
+        assert!(result.is_ok(), "Valid address should create endpoint");
+    }
+
+    #[tokio::test]
+    async fn test_server_endpoint_invalid_address() {
+        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert, key).await.unwrap();
+        let result = api::create_quinn_server_endpoint("invalid-address".to_string(), config).await;
+        assert!(result.is_err(), "Invalid address should fail");
+    }
+
+    #[tokio::test]
+    async fn test_server_endpoint_gets_bound_port() {
+        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert, key).await.unwrap();
+        let endpoint = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = endpoint.inner.local_addr().unwrap();
+        assert!(addr.port() > 0, "Should be bound to a port");
+    }
+
+    // ========================================================================
+    // Client Endpoint Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_client_endpoint_not_accepting() {
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        assert!(client.accept_receiver.is_none(), "Client should not have accept receiver");
+    }
+
+    // ========================================================================
+    // Integration Tests: Connection
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_connection_client_to_server() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
+
+        let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap();
+        assert!(server_conn.is_some(), "Server should accept connection");
+    }
+
+    #[tokio::test]
+    async fn test_connection_remote_address() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
+
+        let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap().unwrap();
+        let remote = api::get_remote_address(server_conn).await.unwrap();
+        assert!(remote.contains("127.0.0.1"), "Remote address should be localhost");
+    }
+
+    #[tokio::test]
+    async fn test_connection_stable_id() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
+
+        let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap().unwrap();
+        let id = api::get_connection_id(server_conn).await.unwrap();
+        assert!(id >= 0, "Connection ID should be non-negative");
+    }
+
+    #[tokio::test]
+    async fn test_connection_alive_before_close() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
+
+        let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap().unwrap();
+        let alive = api::is_connection_alive(server_conn).await.unwrap();
+        assert!(alive, "Connection should be alive before close");
+    }
+
+    // ========================================================================
+    // Integration Tests: Stream Operations
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_stream_open_bidirectional() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let client_conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
+
+        let _server_conn = api::accept_connection_internal(&server, 5000).await.unwrap();
+
+        let result = api::open_bidirectional_stream(client_conn).await;
+        assert!(result.is_ok(), "Should open bidirectional stream");
+    }
+
+    // ========================================================================
+    // Error Handling Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_connection_to_nonexistent_server() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let result = api::connect_to_server(
+            client,
+            "127.0.0.1:1".to_string(), // Port 1 is almost certainly not listening
+            "test".to_string(),
+            false,
+            None,
+        ).await;
+
+        assert!(result.is_err(), "Should fail to connect to nonexistent server");
+    }
+
+    #[tokio::test]
+    async fn test_accept_timeout_no_connection() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert, key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+
+        let result = api::accept_connection_internal(&server, 100).await.unwrap();
+        assert!(result.is_none(), "Should timeout with no connection");
+    }
+
+    #[tokio::test]
+    async fn test_accept_on_client_endpoint() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let result = api::accept_connection_internal(&client, 100).await;
+        assert!(result.is_err(), "Client endpoint should not accept connections");
+    }
 }

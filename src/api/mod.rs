@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use flutter_rust_bridge::frb;
-use flutter_rust_bridge::StreamSink;
+use crate::frb_generated::StreamSink;
 use quinn::{
     Connection, Endpoint, RecvStream, SendStream,
     VarInt,
@@ -196,8 +196,8 @@ pub fn create_connection_stream(
             tokio::spawn(async move {
                 let mut rx = receiver.lock().await;
                 let mut backpressure_guard = backpressure.lock().await;
-                let backpressure_rx = backpressure_guard.take();
-                let mut sink = sink;
+                let mut backpressure_rx = backpressure_guard.take();
+                let sink = sink;
 
                 // Use tokio::select! in a loop to handle both connections and backpressure
                 loop {
@@ -212,7 +212,7 @@ pub fn create_connection_stream(
                                     }
                                 }
                                 None => {
-                                    let _ = sink.done();
+                                    // Channel closed, end the stream
                                     break;
                                 }
                             }
@@ -226,7 +226,7 @@ pub fn create_connection_stream(
                             }
                         } => {
                             // Emit error for dropped connection (but continue processing)
-                            let _ = sink.error(anyhow::anyhow!("{}", error_msg));
+                            let _ = sink.add_error(anyhow::anyhow!("{}", error_msg));
                         }
                     }
                 }
