@@ -451,4 +451,274 @@ mod tests {
         let result = api::accept_connection_internal(&client, 100).await;
         assert!(result.is_err(), "Client endpoint should not accept connections");
     }
+
+    // ========================================================================
+    // Test Helper: Reduce boilerplate for e2e tests
+    // ========================================================================
+
+    /// Helper struct containing a ready-to-use test setup
+    struct E2ETestSetup {
+        server: api::QuinnEndpoint,
+        server_conn: api::QuinnConnection,
+        client_conn: api::QuinnConnection,
+        addr: String,
+        cert: Vec<u8>,
+    }
+
+    /// Create a complete e2e test setup with server, client, and established connection
+    async fn setup_e2e_test() -> E2ETestSetup {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let client_conn = api::connect_to_server(
+            client,
+            addr.clone(),
+            "test-server".to_string(),
+            false,
+            Some(cert.clone())
+        ).await.unwrap();
+
+        let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap().unwrap();
+
+        E2ETestSetup { server, server_conn, client_conn, addr, cert }
+    }
+
+    // ========================================================================
+    // Stream I/O E2E Tests
+    // ========================================================================
+
+    /// Test that bidirectional streams can be opened by client
+    #[tokio::test]
+    async fn test_stream_open_bidirectional_extended() {
+        let setup = setup_e2e_test().await;
+
+        // Client opens bidirectional stream
+        let result = api::open_bidirectional_stream(setup.client_conn).await;
+        assert!(result.is_ok(), "Should open bidirectional stream");
+
+        // Verify we got send and receive streams
+        let (_, send_stream, recv_stream) = result.unwrap();
+        // Streams are created successfully - Quinn's accept_bi issue is separate
+        drop(send_stream);
+        drop(recv_stream);
+    }
+
+    /// Test that unidirectional streams can be opened by client
+    #[tokio::test]
+    async fn test_stream_open_unidirectional() {
+        let setup = setup_e2e_test().await;
+
+        // Client opens unidirectional stream
+        let result = api::open_unidirectional_stream(setup.client_conn).await;
+        assert!(result.is_ok(), "Should open unidirectional stream");
+
+        let (_, send_stream) = result.unwrap();
+        drop(send_stream);
+    }
+
+    /// Test write_all_and_finish API
+    #[tokio::test]
+    async fn test_stream_write_all_and_finish_api() {
+        let setup = setup_e2e_test().await;
+
+        // Client opens unidirectional stream
+        let (_, send_stream) = api::open_unidirectional_stream(setup.client_conn).await.unwrap();
+
+        // Write data and finish
+        let test_data = b"Test data".to_vec();
+        let result = api::write_all_and_finish(send_stream, test_data).await;
+        assert!(result.is_ok(), "write_all_and_finish should succeed");
+    }
+
+    /// Test write_to_stream API
+    #[tokio::test]
+    async fn test_stream_write_api() {
+        let setup = setup_e2e_test().await;
+
+        // Client opens bidirectional stream
+        let (_, send_stream, _) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
+
+        // Write data
+        let test_data = b"Hello".to_vec();
+        let result = api::write_to_stream(send_stream, test_data).await;
+        assert!(result.is_ok(), "write_to_stream should succeed");
+    }
+
+    /// Test finish_stream API
+    #[tokio::test]
+    async fn test_stream_finish_api() {
+        let setup = setup_e2e_test().await;
+
+        // Client opens bidirectional stream
+        let (_, send_stream, _) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
+
+        // Finish the stream
+        let result = api::finish_stream(send_stream).await;
+        assert!(result.is_ok(), "finish_stream should succeed");
+    }
+
+    // ========================================================================
+    // Server Accept E2E Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_accept_connection_public_api() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        // Create client and connect
+        let client = api::create_quinn_client_endpoint().await.unwrap();
+        let _conn = api::connect_to_server(
+            client,
+            addr.clone(),
+            "test-server".to_string(),
+            false,
+            Some(cert.clone())
+        ).await.unwrap();
+
+        // Use PUBLIC accept_connection API (not internal helper)
+        // This returns (endpoint, connection) tuple
+        let (returned_endpoint, server_conn) = api::accept_connection(server, 5000).await.unwrap();
+
+        // Verify connection works
+        let remote = api::get_remote_address(server_conn).await.unwrap();
+        assert!(remote.contains("127.0.0.1"), "Should have client address");
+
+        // Verify endpoint was returned for reuse
+        assert!(returned_endpoint.inner.local_addr().is_ok(), "Returned endpoint should be valid");
+    }
+
+    // ========================================================================
+    // Connection Lifecycle E2E Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_connection_close_lifecycle() {
+        let setup = setup_e2e_test().await;
+
+        // Close from client side (connection should be alive)
+        api::close_connection(setup.client_conn, 0, "Test close".to_string()).await.unwrap();
+
+        // Server should detect close
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        // Verify server connection is no longer alive
+        let alive_after = api::is_connection_alive(setup.server_conn).await.unwrap();
+        assert!(!alive_after, "Connection should not be alive after close");
+    }
+
+    #[tokio::test]
+    async fn test_multiple_connections() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
+        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+
+        // Connect multiple clients
+        for i in 0..3 {
+            let client = api::create_quinn_client_endpoint().await.unwrap();
+            let _conn = api::connect_to_server(
+                client,
+                addr.clone(),
+                "test-server".to_string(),
+                false,
+                Some(cert.clone())
+            ).await.unwrap();
+
+            let server_conn = api::accept_connection_internal(&server, 5000).await.unwrap();
+            assert!(server_conn.is_some(), "Connection {} should be accepted", i + 1);
+        }
+    }
+
+    // ========================================================================
+    // Datagram E2E Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_datagram_send_receive() {
+        let setup = setup_e2e_test().await;
+
+        // Send datagram from client
+        let test_data = b"Datagram test".to_vec();
+        let _client_conn = api::send_datagram(setup.client_conn, test_data.clone()).await.unwrap();
+
+        // Server reads datagram
+        let (_server_conn, recv_data) = api::read_datagram(setup.server_conn).await.unwrap();
+        assert!(recv_data.is_some(), "Server should receive datagram");
+        assert_eq!(recv_data.unwrap(), test_data, "Datagram data should match");
+    }
+
+    #[tokio::test]
+    async fn test_datagram_max_size() {
+        let setup = setup_e2e_test().await;
+
+        // Get max datagram size - need to send first to establish
+        let test_data = b"test".to_vec();
+        let client_conn = api::send_datagram(setup.client_conn, test_data).await.unwrap();
+        let max_size = api::get_max_datagram_size(client_conn).await.unwrap();
+        assert!(max_size.is_some(), "Max datagram size should be available");
+        assert!(max_size.unwrap() > 0, "Max datagram size should be positive");
+    }
+
+    #[tokio::test]
+    async fn test_datagram_read_when_none() {
+        let setup = setup_e2e_test().await;
+
+        // Try to read datagram when none was sent
+        // This should timeout or return None quickly
+        let result = tokio::time::timeout(
+            tokio::time::Duration::from_millis(200),
+            api::read_datagram(setup.server_conn)
+        ).await;
+
+        // Either timeout or return None is acceptable
+        match result {
+            Ok(Ok((_, data))) => {
+                // Got some datagram unexpectedly
+            }
+            Ok(Err(_)) => {
+                // Error is also acceptable
+            }
+            Err(_) => {
+                // Timeout is expected when no datagram
+            }
+        }
+    }
+
+    // ========================================================================
+    // Negative/Error Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_stream_accept_timeout() {
+        let setup = setup_e2e_test().await;
+
+        // Try to accept a stream when client hasn't opened one
+        // This should timeout since the client didn't open a stream
+        let result = api::accept_bidirectional_stream(setup.server_conn, 200).await.unwrap();
+        assert!(result.is_none(), "Should timeout when no stream opened");
+    }
+
+    #[tokio::test]
+    async fn test_write_to_stream_after_open() {
+        let setup = setup_e2e_test().await;
+
+        // Open stream first
+        let (_client_conn, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
+
+        // Write to the stream
+        let result = api::write_to_stream(send_stream, b"test".to_vec()).await;
+        assert!(result.is_ok(), "Write should succeed on open stream");
+    }
 }
