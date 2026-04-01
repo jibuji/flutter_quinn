@@ -363,13 +363,19 @@ final class QuicConnectionHandle {
   }) : _remoteAddress = remoteAddress,
        _connectionId = connectionId;
 
-  Future<String> getRemoteAddress() async {
-    return _remoteAddress;
-  }
+  /// The remote address of this connection (synchronous access).
+  String get remoteAddress => _remoteAddress;
 
-  Future<int> getConnectionId() async {
-    return _connectionId;
-  }
+  /// The stable connection identifier (synchronous access).
+  int get connectionId => _connectionId;
+
+  /// Returns the remote address (legacy async API, prefer [remoteAddress] property).
+  @Deprecated('Use remoteAddress property instead')
+  Future<String> getRemoteAddress() async => _remoteAddress;
+
+  /// Returns the connection ID (legacy async API, prefer [connectionId] property).
+  @Deprecated('Use connectionId property instead')
+  Future<int> getConnectionId() async => _connectionId;
 
   Future<bool> isAlive() async {
     await RustQuinnFacade._ensureInitialized();
@@ -469,7 +475,14 @@ final class QuicConnectionHandle {
     await low.sendDatagram(connection: _requireConnection(), data: data);
   }
 
-  Future<Uint8List?> readDatagram() async {
+  /// Reads the next unreliable datagram from the connection (blocking).
+  ///
+  /// This method blocks until a datagram arrives or the connection is lost.
+  /// Use it when you expect data. For timeout-based patterns, wrap the call
+  /// with `Future.timeout()` or use connection aliveness checks first.
+  ///
+  /// Throws `QuicConnectionLostException` if the connection is lost while waiting.
+  Future<Uint8List> readDatagram() async {
     await RustQuinnFacade._ensureInitialized();
     _ensureConnectionUsable(operation: 'read datagram');
     try {
@@ -539,7 +552,10 @@ final class QuicSendStreamHandle {
     await RustQuinnFacade._ensureInitialized();
     _ensureWritable(operation: 'write');
     try {
-      _inner = await low.writeToStream(stream: _requireSendStream(), data: data);
+      _inner = await low.writeToStream(
+        stream: _requireSendStream(operation: 'write'),
+        data: data,
+      );
     } catch (error) {
       throw _mapSendWriteError(error, operation: 'write');
     }
@@ -549,18 +565,25 @@ final class QuicSendStreamHandle {
     await RustQuinnFacade._ensureInitialized();
     _ensureWritable(operation: 'write and finish');
     try {
-      _inner = await low.writeToStream(stream: _requireSendStream(), data: data);
+      _inner = await low.writeToStream(
+        stream: _requireSendStream(operation: 'write and finish'),
+        data: data,
+      );
     } catch (error) {
       throw _mapSendWriteError(error, operation: 'write and finish');
     }
-    await low.finishStream(stream: _requireSendStream());
+    await low.finishStream(
+      stream: _requireSendStream(operation: 'finish'),
+    );
     _markTerminal('finished');
   }
 
   Future<void> finish() async {
     await RustQuinnFacade._ensureInitialized();
     _ensureWritable(operation: 'finish');
-    await low.finishStream(stream: _requireSendStream());
+    await low.finishStream(
+      stream: _requireSendStream(operation: 'finish'),
+    );
     _markTerminal('finished');
   }
 
@@ -569,7 +592,7 @@ final class QuicSendStreamHandle {
     _validateUint32(errorCode, 'errorCode');
     _ensureWritable(operation: 'reset');
     await low.resetSendStream(
-      stream: _requireSendStream(),
+      stream: _requireSendStream(operation: 'reset'),
       errorCode: errorCode,
     );
     _markTerminal('reset');
@@ -591,16 +614,31 @@ final class QuicSendStreamHandle {
     }
   }
 
-  low.QuinnSendStream _requireSendStream() {
+  low.QuinnSendStream _requireSendStream({required String operation}) {
+    if (_disposed) {
+      throw QuicSendStreamStateException(
+        state: 'disposed',
+        operation: operation,
+      );
+    }
+    final terminalState = _terminalState;
+    if (terminalState != null) {
+      throw QuicSendStreamStateException(
+        state: terminalState,
+        operation: operation,
+      );
+    }
     final inner = _inner;
     if (inner == null) {
-      throw StateError('Send stream handle has been disposed.');
+      throw StateError('Send stream handle has no inner reference.');
     }
     return inner;
   }
 
   void _markTerminal(String state) {
     _terminalState = state;
+    // Clear _inner to prevent double-dispose issues - the stream is no longer usable
+    // for writes after reaching terminal state, so no need to keep the reference
     _inner = null;
   }
 }

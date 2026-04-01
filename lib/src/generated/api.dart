@@ -144,9 +144,16 @@ Future<void> sendDatagram({
   data: data,
 );
 
-/// Read an unreliable datagram
-/// Returns received data
-Future<Uint8List?> readDatagram({required QuinnConnection connection}) =>
+/// Read an unreliable datagram (BLOCKING)
+///
+/// This function blocks until a datagram arrives or the connection errors.
+/// Use it when you expect data or want to wait for it. For non-blocking
+/// polling, check if the connection is alive first or use timeout patterns
+/// at the application layer.
+///
+/// Returns the received datagram data.
+/// Errors with `quic_connection_lost:*:*` if the connection is lost.
+Future<Uint8List> readDatagram({required QuinnConnection connection}) =>
     RustLib.instance.api.crateApiReadDatagram(connection: connection);
 
 /// Get maximum datagram size

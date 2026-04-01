@@ -707,7 +707,7 @@ void main() {
         commonName: 'native-test-remote-address',
       );
 
-      final remote = await fixture.serverConnection.getRemoteAddress();
+      final remote = fixture.serverConnection.remoteAddress;
       expect(remote, isNotEmpty);
       expect(remote, contains('127.0.0.1'));
     }, skip: _nativeSkipReason);
@@ -718,7 +718,7 @@ void main() {
         commonName: 'native-test-connection-id',
       );
 
-      final id = await fixture.serverConnection.getConnectionId();
+      final id = fixture.serverConnection.connectionId;
       expect(id, greaterThan(0));
     }, skip: _nativeSkipReason);
 

@@ -95,6 +95,8 @@ Façade calls auto-initialize the FRB runtime on first use. You may still call `
 - `readToEnd(maxLen: ...)` throws `QuicReadOverflowException` if the peer sends more than `maxLen` bytes before EOF.
 - `read(maxLen: ...)` / `readToEnd(maxLen: ...)` surface peer stream resets as `QuicRecvResetException`.
 - `read(maxLen: ...)` can surface recv stream state issues such as closed streams as `QuicRecvStreamStateException`.
+- `readDatagram()` blocks until a datagram arrives or the connection is lost — it never returns "no data available".
+- `connection.remoteAddress` and `connection.connectionId` are synchronous properties (cached at connection creation).
 - `connect(..., tls: const QuicTlsConfig.system())` now attempts certificate verification against system root certificates in the Rust layer.
 - `QuicTlsConfig.system()` is expected to reject self-signed or otherwise untrusted certificates unless the platform trust store already trusts them.
 - System root loading currently depends on what the target platform exposes to `rustls-native-certs`; if no usable roots are available, connect fails from the native layer instead of being pre-rejected by the façade.
@@ -182,7 +184,49 @@ if (maxDatagramSize != null) {
 }
 ```
 
-`readDatagram()` is a receive operation, not a non-blocking poll helper. Use it when you actually expect a datagram or when connection-level errors should surface normally.
+**Blocking behavior:** `readDatagram()` blocks until a datagram arrives or the connection is lost. It does not return "no data available" — use it when you expect data or wrap with `Future.timeout()` for timeout-based patterns.
+
+## Server Behavior
+
+### Connection Accept Queue
+
+The server's connection accept queue has a bounded capacity of 32 pending connections. When the queue is full:
+
+- New incoming connections are dropped silently
+- A warning log is emitted at the Rust layer (`Accept queue full (32 connections pending), dropping connection`)
+- The dropped connection receives no acknowledgment from this server
+
+This design prevents unbounded memory growth under connection flood scenarios. Monitor queue pressure by tracking how quickly `acceptConnectionOrNull()` returns.
+
+## Error Handling
+
+### Connection Loss Kinds
+
+The `QuicConnectionLostException.kind` field indicates why the connection was lost:
+
+| Kind | Meaning |
+|------|---------|
+| `versionMismatch` | QUIC version negotiation failed |
+| `transportError` | Protocol-level transport error |
+| `connectionClosed` | Connection closed by peer (local close) |
+| `applicationClosed` | Application-level close from peer |
+| `reset` | Connection reset abruptly |
+| `timedOut` | Connection timed out |
+| `locallyClosed` | Locally initiated close |
+| `cidsExhausted` | Connection IDs exhausted |
+| `unknown` | Unrecognized error type |
+
+### Rust Layer Error Format
+
+Errors from the Rust layer use structured prefixes:
+
+- `quic_connection_lost:<kind>:<detail>` — connection was lost
+- `quic_recv_reset:<error_code>` — receive stream reset by peer
+- `quic_send_stopped:<error_code>` — send stream stopped by peer
+- `quic_send_closed_stream` — writing to closed stream
+- `quic_recv_closed_stream` — reading from closed stream
+
+The façade layer parses these into typed exceptions (`QuicConnectionLostException`, `QuicRecvResetException`, etc.) with parsed fields.
 
 ## Security
 

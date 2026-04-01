@@ -138,9 +138,7 @@ abstract class RustLibApi extends BaseApi {
     required QuinnConnection connection,
   });
 
-  Future<Uint8List?> crateApiReadDatagram({
-    required QuinnConnection connection,
-  });
+  Future<Uint8List> crateApiReadDatagram({required QuinnConnection connection});
 
   Future<(QuinnRecvStream, Uint8List?)> crateApiReadFromStream({
     required QuinnRecvStream stream,
@@ -740,7 +738,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Uint8List?> crateApiReadDatagram({
+  Future<Uint8List> crateApiReadDatagram({
     required QuinnConnection connection,
   }) {
     return handler.executeNormal(
@@ -759,7 +757,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
           decodeErrorData: sse_decode_AnyhowException,
         ),
         constMeta: kCrateApiReadDatagramConstMeta,

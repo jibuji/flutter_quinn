@@ -344,7 +344,7 @@ mod tests {
             .await
             .unwrap();
         let received = api::read_datagram(&setup.server_conn).await.unwrap();
-        assert_eq!(received, Some(sent));
+        assert_eq!(received, sent);
     }
 
     #[tokio::test]

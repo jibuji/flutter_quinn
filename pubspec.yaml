@@ -1,7 +1,7 @@
 name: rust_quinn
 description: "Custom QUIC plugin using Quinn (Rust) with full server support"
 publish_to: 'none'
-version: 0.1.0
+version: 0.3.0
 
 environment:
   sdk: ^3.11.3

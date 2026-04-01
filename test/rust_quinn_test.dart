@@ -132,8 +132,8 @@ void main() {
         serverName: 'test-server',
       );
 
-      expect(await connection.getRemoteAddress(), '127.0.0.1:57620');
-      expect(await connection.getConnectionId(), 7);
+      expect(connection.remoteAddress, '127.0.0.1:57620');
+      expect(connection.connectionId, 7);
     });
 
     test('getMaxDatagramSize converts native BigInt into int', () async {
@@ -1648,14 +1648,18 @@ class _MockRustLibApi implements frb.RustLibApi {
   }
 
   @override
-  Future<Uint8List?> crateApiReadDatagram({
+  Future<Uint8List> crateApiReadDatagram({
     required raw.QuinnConnection connection,
   }) async {
     final error = readDatagramError;
     if (error != null) {
       throw error;
     }
-    return readDatagramResult;
+    final result = readDatagramResult;
+    if (result == null) {
+      throw StateError('readDatagramResult not set');
+    }
+    return result;
   }
 
   @override

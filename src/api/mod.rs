@@ -494,12 +494,19 @@ pub async fn send_datagram(connection: &QuinnConnection, data: Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Read an unreliable datagram
-/// Returns received data
+/// Read an unreliable datagram (BLOCKING)
+///
+/// This function blocks until a datagram arrives or the connection errors.
+/// Use it when you expect data or want to wait for it. For non-blocking
+/// polling, check if the connection is alive first or use timeout patterns
+/// at the application layer.
+///
+/// Returns the received datagram data.
+/// Errors with `quic_connection_lost:*:*` if the connection is lost.
 #[frb]
-pub async fn read_datagram(connection: &QuinnConnection) -> Result<Option<Vec<u8>>> {
-    let data = match connection.inner.read_datagram().await {
-        Ok(data) => data,
+pub async fn read_datagram(connection: &QuinnConnection) -> Result<Vec<u8>> {
+    match connection.inner.read_datagram().await {
+        Ok(data) => Ok(data.to_vec()),
         Err(error) => {
             bail!(
                 "quic_connection_lost:{}:{}",
@@ -507,8 +514,7 @@ pub async fn read_datagram(connection: &QuinnConnection) -> Result<Option<Vec<u8
                 error
             )
         }
-    };
-    Ok(Some(data.to_vec()))
+    }
 }
 
 /// Get maximum datagram size
