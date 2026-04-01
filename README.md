@@ -67,125 +67,149 @@ flutter test test/rust_quinn_test.dart
 
 ## Usage
 
-### Server
+### API Layers
+
+Application code should use the façade layer only:
+
+| Layer | Purpose | Current shape |
+|-------|---------|---------------|
+| Façade layer | Default Flutter-facing API | stable-handle wrapper API such as `RustQuinnFacade.createClientEndpoint()`, `endpoint.connect()`, `connection.openBidirectionalStream()` |
+| Generated FRB layer | Compatibility / maintenance layer | top-level Dart functions used by the façade implementation |
+
+The default package entrypoint now exports the façade layer only:
 
 ```dart
 import 'package:rust_quinn/rust_quinn.dart';
+```
 
-// Generate or load certificate
-final (certDer, keyDer) = await RustQuinn.generateSelfSignedCert('MyDevice');
+The generated FRB layer remains available only as a compatibility surface for maintenance, migration, or debugging. Normal Flutter code should not depend on it directly.
 
-// Create server config
-final config = await RustQuinn.createServerConfig(
+Façade calls auto-initialize the FRB runtime on first use. You may still call `RustQuinnFacade.init()` explicitly if you want to warm up the library during app startup, but normal application code does not need to do so before calling the public API.
+
+### API Contracts
+
+- `acceptConnection(timeout: ...)` throws `QuicAcceptTimeoutException`, which is also a `TimeoutException`, when no incoming connection is accepted before the timeout expires.
+- `acceptConnectionOrNull(timeout: ...)` returns `null` for that same timeout case and is the preferred polling-style API for server loops.
+- A client endpoint handle remains reusable across multiple `connect*()` calls.
+- `readToEnd(maxLen: ...)` treats `maxLen` as the total allowed payload size for the whole read, not a per-chunk size.
+- `readToEnd(maxLen: ...)` throws `QuicReadOverflowException` if the peer sends more than `maxLen` bytes before EOF.
+- `read(maxLen: ...)` / `readToEnd(maxLen: ...)` surface peer stream resets as `QuicRecvResetException`.
+- `read(maxLen: ...)` can surface recv stream state issues such as closed streams as `QuicRecvStreamStateException`.
+- `connect(..., tls: const QuicTlsConfig.system())` now attempts certificate verification against system root certificates in the Rust layer.
+- `QuicTlsConfig.system()` is expected to reject self-signed or otherwise untrusted certificates unless the platform trust store already trusts them.
+- System root loading currently depends on what the target platform exposes to `rustls-native-certs`; if no usable roots are available, connect fails from the native layer instead of being pre-rejected by the façade.
+- `read(maxLen: ...)` and `readToEnd(maxLen: ...)` require `maxLen > 0`.
+- `close(errorCode: ...)` and `reset(errorCode: ...)` require an unsigned 32-bit value.
+- `QuicServerConfigHandle`, `QuicEndpointHandle`, `QuicConnectionHandle`, `QuicSendStreamHandle`, `QuicRecvStreamHandle`, and `QuicBidirectionalStream` now all provide explicit `dispose()`.
+- All façade handles now provide `isDisposed` so callers can check whether the local handle has already been explicitly released.
+- Using a closed connection now throws `QuicConnectionClosedException`.
+- `connection.close()` performs a protocol-level close, while `connection.dispose()` releases only the local handle and does not add graceful-close semantics.
+- Writing to a send stream after `finish()` or `reset()` throws `QuicSendStreamStateException`.
+- `finish()` / `reset()` may still be used on an already-open send handle after `connection.close()` to mark the local send handle terminal state.
+- Writing to a disposed send stream throws `QuicSendStreamStateException(state: 'disposed', ...)`.
+- Writing to an existing send stream after connection loss or local connection close now surfaces `QuicConnectionLostException`.
+- Reading from a disposed receive stream throws `QuicRecvStreamStateException(state: 'disposed', ...)`.
+- Receive-side connection loss, including peer close surfaced through reads or datagram reads, is normalized to `QuicConnectionLostException`.
+- `QuicConnectionLostException` is the intentionally shared umbrella type for stream/datagram/peer-close connection-loss scenarios; callers should branch on `kind` instead of expecting many narrower subclasses.
+
+### Server
+
+```dart
+import 'dart:typed_data';
+import 'package:rust_quinn/rust_quinn.dart';
+
+final (:certDer, :keyDer) = await RustQuinnFacade.generateSelfSignedCert(
+  commonName: 'MyDevice',
+);
+
+final config = await RustQuinnFacade.createServerConfig(
   certDer: certDer,
   keyDer: keyDer,
 );
 
-// Create and start server
-final endpoint = await RustQuinn.createServerEndpoint(
+final server = await RustQuinnFacade.createServerEndpoint(
   addr: '0.0.0.0:57620',
   config: config,
 );
 
-// Accept incoming connections (the key missing API in flutter_quic!)
 while (true) {
-  final connection = await RustQuinn.acceptConnection(endpoint, timeoutMs: 5000);
-  if (connection != null) {
-    // Handle new connection
-    _handleConnection(connection);
+  final connection = await server.acceptConnectionOrNull(
+    timeout: const Duration(seconds: 5),
+  );
+  if (connection == null) {
+    continue;
   }
+  _handleConnection(connection);
 }
 ```
 
 ### Client
 
 ```dart
-// Create client
-final endpoint = await RustQuinn.createClientEndpoint();
+final client = await RustQuinnFacade.createClientEndpoint();
 
-// Connect to server (insecure mode for local development)
-final connection = await RustQuinn.connect(
-  endpoint: endpoint,
+final connection = await client.connectInsecure(
   addr: '192.168.1.100:57620',
   serverName: 'MyDevice',
-  verifyCertificates: false,  // For self-signed certs
-  pinnedCertDer: null,
 );
 
-// For production with certificate pinning (TOFU)
-final connection = await RustQuinn.connect(
-  endpoint: endpoint,
+final pinnedConnection = await client.connectPinned(
   addr: '192.168.1.100:57620',
   serverName: 'MyDevice',
-  verifyCertificates: true,
-  pinnedCertDer: expectedCertDer,  // Pin to expected certificate
+  pinnedCertDer: expectedCertDer,
 );
 
-// Open stream and send data
-final (send, recv) = await RustQuinn.openBidirectionalStream(connection);
-await RustQuinn.writeAllAndFinish(send, [1, 2, 3, 4]);
+final stream = await connection.openBidirectionalStream();
+await stream.send.writeAllAndFinish(
+  Uint8List.fromList([1, 2, 3, 4]),
+);
 
-// Read response
-final (_, data) = await RustQuinn.readStreamToEnd(recv, maxLen: 1024 * 1024);
+final data = await stream.recv.readToEnd(
+  maxLen: 1024 * 1024,
+);
 ```
 
-## API Reference
+`readToEnd(maxLen: ...)` treats `maxLen` as the total number of bytes allowed for the full read. If the peer sends more data before EOF, the façade throws an error instead of returning a silently truncated or oversized payload.
 
-### Server APIs (the key missing APIs from flutter_quic!)
+For non-blocking-style server accept loops, prefer `acceptConnectionOrNull(...)`. The plain `acceptConnection(...)` method is intended for cases where a timeout should be surfaced as a real error.
 
-| Function | Description |
-|----------|-------------|
-| `createServerConfig()` | Create TLS config from DER cert/key |
-| `createServerEndpoint()` | Create server that accepts connections |
-| `acceptConnection()` | **Accept incoming connection** |
-| `acceptBidirectionalStream()` | Accept incoming bidirectional stream |
-| `acceptUnidirectionalStream()` | Accept incoming unidirectional stream |
+### Datagram Notes
 
-### Client APIs
+```dart
+final maxDatagramSize = await connection.getMaxDatagramSize();
+if (maxDatagramSize != null) {
+  await connection.sendDatagram(Uint8List.fromList([1, 2, 3]));
+}
+```
 
-| Function | Description |
-|----------|-------------|
-| `createClientEndpoint()` | Create client endpoint |
-| `connect()` | Connect to server with optional certificate verification |
-| `openBidirectionalStream()` | Open bidirectional stream |
-| `openUnidirectionalStream()` | Open unidirectional stream |
-
-### Stream I/O
-
-| Function | Description |
-|----------|-------------|
-| `writeToStream()` | Write data to stream |
-| `writeAllAndFinish()` | Write and half-close |
-| `finishStream()` | Half-close send stream |
-| `readFromStream()` | Read chunk from stream |
-| `readStreamToEnd()` | Read all stream data |
-
-### Connection Management
-
-| Function | Description |
-|----------|-------------|
-| `getRemoteAddress()` | Get remote address string |
-| `getConnectionId()` | Get stable connection ID |
-| `isConnectionAlive()` | Check if connection is still open |
-| `closeConnection()` | Close connection with error code |
+`readDatagram()` is a receive operation, not a non-blocking poll helper. Use it when you actually expect a datagram or when connection-level errors should surface normally.
 
 ## Security
 
 ### Certificate Verification
 
-The plugin supports three modes:
+The façade exposes three TLS modes conceptually:
 
 1. **Insecure** (`verifyCertificates: false`) - Accepts all certificates. Use only for local development.
 
 2. **Pinned** (`verifyCertificates: true, pinnedCertDer: [...]`) - Verifies the server presents exactly the expected certificate. Use for TOFU (Trust On First Use).
 
-3. **System CA** (`verifyCertificates: true, pinnedCertDer: null`) - Uses system CA certificates (not yet fully implemented for self-signed certs).
+3. **System CA** (`QuicTlsConfig.system()`) - Uses the native Rust client path to load system root certificates and verify the server against them.
+
+For local self-signed servers, prefer `connectPinned(...)` or `connectInsecure(...)`. `QuicTlsConfig.system()` is intended for certificates that chain to a trust anchor already available in the platform trust store.
+
+The examples below use the façade API exported by the default package entrypoint.
 
 ### TOFU Flow
 
 ```dart
+final endpoint = await RustQuinnFacade.createClientEndpoint();
+
 // First connection: accept any self-signed cert and store it
-final connection = await RustQuinn.connect(..., verifyCertificates: false, ...);
+final connection = await endpoint.connectInsecure(
+  addr: '192.168.1.100:57620',
+  serverName: 'MyDevice',
+);
 
 // Get the server's certificate (you'd implement this)
 final serverCert = await getServerCertificate(connection);
@@ -195,9 +219,9 @@ await storeTrustedCert(deviceId, serverCert);
 
 // Future connections: verify against stored cert
 final trustedCert = await loadTrustedCert(deviceId);
-final connection = await RustQuinn.connect(
-  ...,
-  verifyCertificates: true,
+final pinnedConnection = await endpoint.connectPinned(
+  addr: '192.168.1.100:57620',
+  serverName: 'MyDevice',
   pinnedCertDer: trustedCert,
 );
 ```
@@ -211,8 +235,8 @@ final connection = await RustQuinn.connect(
 │                                    ▼                                     │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
 │  │                    rust_quinn.dart (Dart API)                     │  │
-│  │  - QuinnServerConfig, QuinnEndpoint, QuinnConnection              │  │
-│  │  - QuinnSendStream, QuinnRecvStream                               │  │
+│  │  - RustQuinnFacade, QuicEndpointHandle, QuicConnectionHandle      │  │
+│  │  - QuicSendStreamHandle, QuicRecvStreamHandle                     │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                    │                                     │
 │                                    ▼ flutter_rust_bridge (FFI)          │

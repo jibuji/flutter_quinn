@@ -6,28 +6,31 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `connection_loss_kind`, `create_client_tls_config`
+
 /// Create server config with TLS certificate (DER format)
-Future<QuinnServerConfig> createQuinnServerConfig({
+Future<QuinnServerConfig> createServerConfig({
   required List<int> certDer,
   required List<int> keyDer,
-}) => RustLib.instance.api.crateApiCreateQuinnServerConfig(
+}) => RustLib.instance.api.crateApiCreateServerConfig(
   certDer: certDer,
   keyDer: keyDer,
 );
 
 /// Create a QUIC server endpoint that can accept connections
-Future<QuinnEndpoint> createQuinnServerEndpoint({
+Future<QuinnEndpoint> createServerEndpoint({
   required String addr,
   required QuinnServerConfig config,
-}) => RustLib.instance.api.crateApiCreateQuinnServerEndpoint(
+}) => RustLib.instance.api.crateApiCreateServerEndpoint(
   addr: addr,
   config: config,
 );
 
 /// Accept an incoming connection (SERVER SIDE)
-/// Returns (endpoint, connection) tuple - endpoint returned for reuse
-/// Returns error on timeout or if no connection available
-Future<(QuinnEndpoint, QuinnConnection)> acceptConnection({
+/// Returns Ok(Some(connection)) when a connection is accepted
+/// Returns Ok(None) on timeout
+/// Returns Err if no connection can ever be accepted on this endpoint
+Future<(QuinnConnection, String, BigInt)?> acceptConnection({
   required QuinnEndpoint endpoint,
   required BigInt timeoutMs,
 }) => RustLib.instance.api.crateApiAcceptConnection(
@@ -36,11 +39,11 @@ Future<(QuinnEndpoint, QuinnConnection)> acceptConnection({
 );
 
 /// Create a QUIC client endpoint
-Future<QuinnEndpoint> createQuinnClientEndpoint() =>
-    RustLib.instance.api.crateApiCreateQuinnClientEndpoint();
+Future<QuinnEndpoint> createClientEndpoint() =>
+    RustLib.instance.api.crateApiCreateClientEndpoint();
 
 /// Connect to a server with optional certificate verification
-Future<QuinnConnection> connectToServer({
+Future<(QuinnConnection, String, BigInt)> connectToServer({
   required QuinnEndpoint endpoint,
   required String addr,
   required String serverName,
@@ -54,34 +57,24 @@ Future<QuinnConnection> connectToServer({
   pinnedCertDer: pinnedCertDer,
 );
 
-/// Connect to a server (legacy API with insecure defaults)
-Future<QuinnConnection> connectToServerInsecure({
-  required QuinnEndpoint endpoint,
-  required String addr,
-  required String serverName,
-}) => RustLib.instance.api.crateApiConnectToServerInsecure(
-  endpoint: endpoint,
-  addr: addr,
-  serverName: serverName,
+/// Open a bidirectional stream
+Future<(QuinnSendStream, QuinnRecvStream)> openBidirectionalStream({
+  required QuinnConnection connection,
+}) => RustLib.instance.api.crateApiOpenBidirectionalStream(
+  connection: connection,
 );
 
-/// Open a bidirectional stream
-Future<(QuinnConnection, QuinnSendStream, QuinnRecvStream)>
-openBidirectionalStream({required QuinnConnection connection}) => RustLib
-    .instance
-    .api
-    .crateApiOpenBidirectionalStream(connection: connection);
-
 /// Open a unidirectional stream
-Future<(QuinnConnection, QuinnSendStream)> openUnidirectionalStream({
+Future<QuinnSendStream> openUnidirectionalStream({
   required QuinnConnection connection,
 }) => RustLib.instance.api.crateApiOpenUnidirectionalStream(
   connection: connection,
 );
 
 /// Accept a bidirectional stream (SERVER SIDE)
-Future<(QuinnConnection, QuinnSendStream, QuinnRecvStream)?>
-acceptBidirectionalStream({
+/// Returns Ok(Some(...)) if stream accepted, Ok(None) on timeout, Err on failures
+/// This distinguishes timeout from actual errors so caller can handle appropriately
+Future<(QuinnSendStream, QuinnRecvStream)?> acceptBidirectionalStream({
   required QuinnConnection connection,
   required BigInt timeoutMs,
 }) => RustLib.instance.api.crateApiAcceptBidirectionalStream(
@@ -90,7 +83,8 @@ acceptBidirectionalStream({
 );
 
 /// Accept a unidirectional stream (SERVER SIDE)
-Future<(QuinnConnection, QuinnRecvStream)?> acceptUnidirectionalStream({
+/// Returns Ok(Some(...)) if stream accepted, Ok(None) on timeout, Err on failures
+Future<QuinnRecvStream?> acceptUnidirectionalStream({
   required QuinnConnection connection,
   required BigInt timeoutMs,
 }) => RustLib.instance.api.crateApiAcceptUnidirectionalStream(
@@ -104,40 +98,27 @@ Future<QuinnSendStream> writeToStream({
   required List<int> data,
 }) => RustLib.instance.api.crateApiWriteToStream(stream: stream, data: data);
 
-/// Write all data and finish the stream
-Future<void> writeAllAndFinish({
-  required QuinnSendStream stream,
-  required List<int> data,
-}) =>
-    RustLib.instance.api.crateApiWriteAllAndFinish(stream: stream, data: data);
-
 /// Finish a send stream (half-close)
 Future<void> finishStream({required QuinnSendStream stream}) =>
     RustLib.instance.api.crateApiFinishStream(stream: stream);
 
+/// Reset a send stream immediately
+Future<void> resetSendStream({
+  required QuinnSendStream stream,
+  required int errorCode,
+}) => RustLib.instance.api.crateApiResetSendStream(
+  stream: stream,
+  errorCode: errorCode,
+);
+
 /// Read data from a receive stream
+/// Returns Option<data> - None indicates stream ended cleanly
+/// Errors are propagated so caller can distinguish EOF from failures
 Future<(QuinnRecvStream, Uint8List?)> readFromStream({
   required QuinnRecvStream stream,
   required BigInt maxLen,
 }) =>
     RustLib.instance.api.crateApiReadFromStream(stream: stream, maxLen: maxLen);
-
-/// Read all data from a stream until end
-Future<(QuinnRecvStream, Uint8List)> readStreamToEnd({
-  required QuinnRecvStream stream,
-  required BigInt maxLen,
-}) => RustLib.instance.api.crateApiReadStreamToEnd(
-  stream: stream,
-  maxLen: maxLen,
-);
-
-/// Get the remote address of a connection
-Future<String> getRemoteAddress({required QuinnConnection connection}) =>
-    RustLib.instance.api.crateApiGetRemoteAddress(connection: connection);
-
-/// Get the stable ID of a connection
-Future<BigInt> getConnectionId({required QuinnConnection connection}) =>
-    RustLib.instance.api.crateApiGetConnectionId(connection: connection);
 
 /// Close a connection
 Future<void> closeConnection({
@@ -155,7 +136,7 @@ Future<bool> isConnectionAlive({required QuinnConnection connection}) =>
     RustLib.instance.api.crateApiIsConnectionAlive(connection: connection);
 
 /// Send an unreliable datagram
-Future<QuinnConnection> sendDatagram({
+Future<void> sendDatagram({
   required QuinnConnection connection,
   required List<int> data,
 }) => RustLib.instance.api.crateApiSendDatagram(
@@ -164,10 +145,9 @@ Future<QuinnConnection> sendDatagram({
 );
 
 /// Read an unreliable datagram
-/// Returns (connection, Option<data>) - connection returned for reuse
-Future<(QuinnConnection, Uint8List?)> readDatagram({
-  required QuinnConnection connection,
-}) => RustLib.instance.api.crateApiReadDatagram(connection: connection);
+/// Returns received data
+Future<Uint8List?> readDatagram({required QuinnConnection connection}) =>
+    RustLib.instance.api.crateApiReadDatagram(connection: connection);
 
 /// Get maximum datagram size
 Future<BigInt?> getMaxDatagramSize({required QuinnConnection connection}) =>

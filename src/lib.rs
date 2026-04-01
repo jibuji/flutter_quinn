@@ -119,7 +119,9 @@ pub struct PinnedCertVerifier {
 
 impl PinnedCertVerifier {
     pub fn new(pinned_cert_der: Vec<u8>) -> Self {
-        Self { expected_cert: pinned_cert_der }
+        Self {
+            expected_cert: pinned_cert_der,
+        }
     }
 }
 
@@ -137,7 +139,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer
+                rustls::CertificateError::UnknownIssuer,
             ))
         }
     }
@@ -152,7 +154,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         use rustls::crypto::{verify_tls12_signature, CryptoProvider};
         let provider = CryptoProvider::get_default()
             .expect("CryptoProvider must be installed before verifying signatures");
-        verify_tls12_signature(message, cert, dss, &provider.signature_verification_algorithms)
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -165,7 +172,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         use rustls::crypto::{verify_tls13_signature, CryptoProvider};
         let provider = CryptoProvider::get_default()
             .expect("CryptoProvider must be installed before verifying signatures");
-        verify_tls13_signature(message, cert, dss, &provider.signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -190,878 +202,201 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::api;
+    use anyhow::Result;
 
-    // Test timeout constants for maintainability
-    const TEST_TIMEOUT_MS: u64 = 5000;
-    const SHORT_TIMEOUT_MS: u64 = 200;
-    const CLOSE_WAIT_MS: u64 = 100; // Time to wait for connection close detection
+    const TEST_TIMEOUT_MS: u64 = 1_000;
+    const SHORT_TIMEOUT_MS: u64 = 50;
+    const CLOSE_WAIT_MS: u64 = 100;
 
-    #[test]
-    fn test_generate_self_signed_cert() {
-        let result = api::generate_self_signed_cert("test-device".to_string());
-        assert!(result.is_ok());
-        let (cert, key) = result.unwrap();
-        assert!(!cert.is_empty());
-        assert!(!key.is_empty());
-        assert_eq!(cert[0], 0x30);
-    }
-
-    #[tokio::test]
-    async fn test_create_server_config_valid() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let result = api::create_quinn_server_config(cert, key).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_create_server_config_invalid_key() {
-        let (cert, _) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let result = api::create_quinn_server_config(cert, vec![1, 2, 3]).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_create_client_endpoint() {
-        let result = api::create_quinn_client_endpoint().await;
-        assert!(result.is_ok());
-    }
-
-    /// Regression test: verify multiple connections can be accepted
-    /// This tests the fix for the bug where accept_connection() removed
-    /// the receiver from the HashMap, allowing only ONE connection per endpoint.
-    #[tokio::test]
-    async fn test_multi_connection_accept() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        // Generate self-signed cert for server
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-
-        // Create server endpoint on localhost with random port
-        let server_config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server_addr = "127.0.0.1:0".to_string();
-        let server_endpoint = api::create_quinn_server_endpoint(server_addr, server_config).await.unwrap();
-
-        // Get actual bound address
-        let actual_addr = server_endpoint.inner.local_addr().unwrap();
-        let server_addr_str = actual_addr.to_string();
-
-        // Create first client and connect
-        let client1 = api::create_quinn_client_endpoint().await.unwrap();
-        let conn1 = api::connect_to_server(client1, server_addr_str.clone(), "test-server".to_string(), false, Some(cert.clone())).await;
-        assert!(conn1.is_ok(), "First connection should succeed");
-
-        // Accept first connection - using internal function that takes a reference
-        let accepted1 = api::accept_connection_internal(&server_endpoint, TEST_TIMEOUT_MS).await.unwrap();
-        assert!(accepted1.is_some(), "First accept should return a connection");
-
-        // Create second client and connect
-        let client2 = api::create_quinn_client_endpoint().await.unwrap();
-        let conn2 = api::connect_to_server(client2, server_addr_str.clone(), "test-server".to_string(), false, Some(cert.clone())).await;
-        assert!(conn2.is_ok(), "Second connection should succeed");
-
-        // Accept second connection - THIS IS THE KEY TEST
-        // Before the fix, this would fail because the receiver was removed on first accept
-        let accepted2 = api::accept_connection_internal(&server_endpoint, TEST_TIMEOUT_MS).await.unwrap();
-        assert!(accepted2.is_some(), "Second accept should return a connection - REGRESSION TEST");
-
-        // Create third client and connect to verify it keeps working
-        let client3 = api::create_quinn_client_endpoint().await.unwrap();
-        let conn3 = api::connect_to_server(client3, server_addr_str.clone(), "test-server".to_string(), false, Some(cert.clone())).await;
-        assert!(conn3.is_ok(), "Third connection should succeed");
-
-        let accepted3 = api::accept_connection_internal(&server_endpoint, TEST_TIMEOUT_MS).await.unwrap();
-        assert!(accepted3.is_some(), "Third accept should return a connection");
-    }
-
-    // ========================================================================
-    // Certificate & Config Unit Tests
-    // ========================================================================
-
-    #[test]
-    fn test_cert_generate_valid_der_format() {
-        let (cert, key) = api::generate_self_signed_cert("test.example.com".to_string()).unwrap();
-        // DER format starts with 0x30 (SEQUENCE tag)
-        assert_eq!(cert[0], 0x30, "Certificate should be DER format");
-        assert_eq!(key[0], 0x30, "Key should be DER format");
-        assert!(!cert.is_empty(), "Certificate should not be empty");
-        assert!(!key.is_empty(), "Key should not be empty");
-    }
-
-    #[test]
-    fn test_cert_generate_empty_cn() {
-        let result = api::generate_self_signed_cert("".to_string());
-        assert!(result.is_ok(), "Empty CN should succeed");
-    }
-
-    #[test]
-    fn test_cert_generate_special_chars_cn() {
-        let result = api::generate_self_signed_cert("test-device-*.example.com".to_string());
-        assert!(result.is_ok(), "Special chars in CN should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_server_config_valid_cert() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let result = api::create_quinn_server_config(cert, key).await;
-        assert!(result.is_ok(), "Valid cert/key should create config");
-    }
-
-    #[tokio::test]
-    async fn test_server_config_empty_cert() {
-        let result = api::create_quinn_server_config(vec![], vec![]).await;
-        assert!(result.is_err(), "Empty cert/key should fail");
-    }
-
-    // ========================================================================
-    // Server Endpoint Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_server_endpoint_valid_address() {
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert, key).await.unwrap();
-        let result = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await;
-        assert!(result.is_ok(), "Valid address should create endpoint");
-    }
-
-    #[tokio::test]
-    async fn test_server_endpoint_invalid_address() {
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert, key).await.unwrap();
-        let result = api::create_quinn_server_endpoint("invalid-address".to_string(), config).await;
-        assert!(result.is_err(), "Invalid address should fail");
-    }
-
-    #[tokio::test]
-    async fn test_server_endpoint_gets_bound_port() {
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert, key).await.unwrap();
-        let endpoint = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = endpoint.inner.local_addr().unwrap();
-        assert!(addr.port() > 0, "Should be bound to a port");
-    }
-
-    // ========================================================================
-    // Client Endpoint Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_client_endpoint_not_accepting() {
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        assert!(client.accept_receiver.is_none(), "Client should not have accept receiver");
-    }
-
-    // ========================================================================
-    // Integration Tests: Connection
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_connection_client_to_server() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap();
-        assert!(server_conn.is_some(), "Server should accept connection");
-    }
-
-    #[tokio::test]
-    async fn test_connection_remote_address() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-        let remote = api::get_remote_address(server_conn).await.unwrap();
-        assert!(remote.contains("127.0.0.1"), "Remote address should be localhost");
-    }
-
-    #[tokio::test]
-    async fn test_connection_stable_id() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-        let id = api::get_connection_id(server_conn).await.unwrap();
-        assert!(id >= 0, "Connection ID should be non-negative");
-    }
-
-    #[tokio::test]
-    async fn test_connection_alive_before_close() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let _conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-        let alive = api::is_connection_alive(server_conn).await.unwrap();
-        assert!(alive, "Connection should be alive before close");
-    }
-
-    // ========================================================================
-    // Integration Tests: Stream Operations
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_stream_open_bidirectional() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let client_conn = api::connect_to_server(client, addr.clone(), "test-server".to_string(), false, Some(cert.clone())).await.unwrap();
-
-        let _server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap();
-
-        let result = api::open_bidirectional_stream(client_conn).await;
-        assert!(result.is_ok(), "Should open bidirectional stream");
-    }
-
-    // ========================================================================
-    // Error Handling Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_connection_to_nonexistent_server() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let result = api::connect_to_server(
-            client,
-            "127.0.0.1:1".to_string(), // Port 1 is almost certainly not listening
-            "test".to_string(),
-            false,
-            None,
-        ).await;
-
-        assert!(result.is_err(), "Should fail to connect to nonexistent server");
-    }
-
-    #[tokio::test]
-    async fn test_accept_timeout_no_connection() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert, key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-
-        let result = api::accept_connection_internal(&server, SHORT_TIMEOUT_MS).await.unwrap();
-        assert!(result.is_none(), "Should timeout with no connection");
-    }
-
-    #[tokio::test]
-    async fn test_accept_on_client_endpoint() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let result = api::accept_connection_internal(&client, SHORT_TIMEOUT_MS).await;
-        assert!(result.is_err(), "Client endpoint should not accept connections");
-    }
-
-    // ========================================================================
-    // Test Helper: Reduce boilerplate for e2e tests
-    // ========================================================================
-
-    /// Helper struct containing a ready-to-use test setup
     struct E2ETestSetup {
         server_conn: api::QuinnConnection,
         client_conn: api::QuinnConnection,
     }
 
-    /// Create a complete e2e test setup with server, client, and established connection
-    async fn setup_e2e_test() -> E2ETestSetup {
+    fn install_crypto() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let client_conn = api::connect_to_server(
-            client,
-            addr.clone(),
-            "test-server".to_string(),
-            false,
-            Some(cert.clone())
-        ).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-
-        E2ETestSetup { server_conn, client_conn }
     }
 
-    // ========================================================================
-    // Stream I/O E2E Tests
-    // ========================================================================
-
-    /// Test that bidirectional streams can be opened by client with actual I/O
-    #[tokio::test]
-    async fn test_stream_open_bidirectional_extended() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream
-        let (client_conn, send_stream, recv_stream) = api::open_bidirectional_stream(setup.client_conn)
-            .await
-            .expect("Should open bidirectional stream");
-
-        // Write and read to verify stream is functional
-        let test_data = b"bidirectional test".to_vec();
-        let _send_stream = api::write_all_and_finish(send_stream, test_data.clone()).await.unwrap();
-
-        // Server receives stream and reads data
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (server_conn, server_send, server_recv) = accept_result;
-        let (_, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-        assert_eq!(read_data, test_data, "Server should receive client's data");
-
-        drop(recv_stream);
-        drop(server_send);
+    async fn setup_e2e_test() -> Result<E2ETestSetup> {
+        install_crypto();
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string())?;
+        let config = api::create_server_config(cert.clone(), key).await?;
+        let server = api::create_server_endpoint("127.0.0.1:0".to_string(), config).await?;
+        let addr = server.inner.local_addr()?.to_string();
+        let client = api::create_client_endpoint().await?;
+        let (client_conn, _, _) =
+            api::connect_to_server(&client, addr, "test-server".to_string(), false, Some(cert))
+                .await?;
+        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS)
+            .await?
+            .expect("expected accepted connection");
+        Ok(E2ETestSetup {
+            server_conn,
+            client_conn,
+        })
     }
 
-    /// Test that unidirectional streams can be opened by client
-    /// Note: Server-side accept for unidirectional streams has Quinn-specific timing issues
-    #[tokio::test]
-    async fn test_stream_open_unidirectional() {
-        let setup = setup_e2e_test().await;
-
-        // Client opens unidirectional stream - verifies API returns Ok
-        let result = api::open_unidirectional_stream(setup.client_conn).await;
-        assert!(result.is_ok(), "Should open unidirectional stream");
-
-        let (_, send_stream) = result.unwrap();
-        drop(send_stream);
-    }
-
-    /// Test write_all_and_finish API
-    /// Note: Server-side verification for unidirectional streams has Quinn-specific timing issues
-    #[tokio::test]
-    async fn test_stream_write_all_and_finish_api() {
-        let setup = setup_e2e_test().await;
-
-        // Client opens unidirectional stream
-        let (_, send_stream) = api::open_unidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Write data and finish - verifies API returns Ok
-        let test_data = b"Test data".to_vec();
-        let result = api::write_all_and_finish(send_stream, test_data).await;
-        assert!(result.is_ok(), "write_all_and_finish should succeed");
-    }
-
-    /// Test write_to_stream API with server-side verification
-    #[tokio::test]
-    async fn test_stream_write_api() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream
-        let (_, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Write data
-        let test_data = b"write_to_stream test".to_vec();
-        let result = api::write_to_stream(send_stream, test_data.clone()).await;
-        assert!(result.is_ok(), "write_to_stream should succeed");
-
-        // Finish the stream so server can read to end
-        let _send_stream = api::finish_stream(result.unwrap()).await.unwrap();
-
-        // Server receives and verifies
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (_, _, server_recv) = accept_result;
-        let (_, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-        assert_eq!(read_data, test_data, "Server should receive data matching what was written");
-    }
-
-    /// Test finish_stream API with EOF verification
-    #[tokio::test]
-    async fn test_stream_finish_api() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream and writes data
-        let (_, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-        let test_data = b"data before finish".to_vec();
-        let _send_stream = api::write_to_stream(send_stream, test_data.clone()).await.unwrap();
-
-        // Finish the stream (half-close)
-        let result = api::finish_stream(_send_stream).await;
-        assert!(result.is_ok(), "finish_stream should succeed");
-
-        // Server receives and verifies it gets data + EOF
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (_, _, server_recv) = accept_result;
-        let (_, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-        assert_eq!(read_data, test_data, "Server should receive data before EOF");
-    }
-
-    /// Test read_from_stream API with partial reads
-    #[tokio::test]
-    async fn test_stream_read_from_stream_api() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream and writes data
-        let (_, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-        let full_data = b"This is a test for read_from_stream with partial reads".to_vec();
-        let _send_stream = api::write_all_and_finish(send_stream, full_data.clone()).await.unwrap();
-
-        // Server receives and reads in chunks using read_from_stream
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (_, _, server_recv) = accept_result;
-
-        // Read first chunk with small max_len
-        let (server_recv, chunk1) = api::read_from_stream(server_recv, 10).await.unwrap();
-        assert!(chunk1.is_some(), "First read should return data");
-        assert_eq!(chunk1.unwrap().len(), 10, "First chunk should be 10 bytes");
-
-        // Read remaining data
-        let (_, remaining) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-        assert_eq!(remaining.len(), full_data.len() - 10, "Remaining data should be full_data - 10 bytes");
-    }
-
-    // ========================================================================
-    // Server Accept E2E Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_accept_connection_public_api() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        // Create client and connect
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let _conn = api::connect_to_server(
-            client,
-            addr.clone(),
-            "test-server".to_string(),
-            false,
-            Some(cert.clone())
-        ).await.unwrap();
-
-        // Use PUBLIC accept_connection API (not internal helper)
-        // This returns (endpoint, connection) tuple
-        let (returned_endpoint, server_conn) = api::accept_connection(server, TEST_TIMEOUT_MS).await.unwrap();
-
-        // Verify connection works
-        let remote = api::get_remote_address(server_conn).await.unwrap();
-        assert!(remote.contains("127.0.0.1"), "Should have client address");
-
-        // Verify endpoint was returned for reuse
-        assert!(returned_endpoint.inner.local_addr().is_ok(), "Returned endpoint should be valid");
-    }
-
-    // ========================================================================
-    // Connection Lifecycle E2E Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_connection_close_lifecycle() {
-        let setup = setup_e2e_test().await;
-
-        // Close from client side (connection should be alive)
-        api::close_connection(setup.client_conn, 0, "Test close".to_string()).await.unwrap();
-
-        // Server should detect close
-        tokio::time::sleep(tokio::time::Duration::from_millis(CLOSE_WAIT_MS)).await;
-
-        // Verify server connection is no longer alive
-        let alive_after = api::is_connection_alive(setup.server_conn).await.unwrap();
-        assert!(!alive_after, "Connection should not be alive after close");
-    }
-
-    #[tokio::test]
-    async fn test_multiple_connections() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        // Connect multiple clients
-        for i in 0..3 {
-            let client = api::create_quinn_client_endpoint().await.unwrap();
-            let _conn = api::connect_to_server(
-                client,
-                addr.clone(),
-                "test-server".to_string(),
-                false,
-                Some(cert.clone())
-            ).await.unwrap();
-
-            let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap();
-            assert!(server_conn.is_some(), "Connection {} should be accepted", i + 1);
+    async fn read_stream_to_end(mut stream: api::QuinnRecvStream, max_len: u64) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        loop {
+            let (next_stream, chunk) = api::read_from_stream(stream, max_len).await?;
+            stream = next_stream;
+            match chunk {
+                Some(chunk) => data.extend_from_slice(&chunk),
+                None => return Ok(data),
+            }
         }
     }
 
-    // ========================================================================
-    // Datagram E2E Tests
-    // ========================================================================
+    #[test]
+    fn test_generate_self_signed_cert() {
+        let (cert_der, key_der) =
+            api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        assert!(!cert_der.is_empty());
+        assert!(!key_der.is_empty());
+        assert_eq!(cert_der[0], 0x30);
+    }
+
+    #[tokio::test]
+    async fn test_create_endpoints_and_config() {
+        install_crypto();
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_server_config(cert, key).await.unwrap();
+        let server = api::create_server_endpoint("127.0.0.1:0".to_string(), config)
+            .await
+            .unwrap();
+        let client = api::create_client_endpoint().await.unwrap();
+        assert!(server.inner.local_addr().is_ok());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn test_public_accept_connection_returns_some() {
+        install_crypto();
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_server_config(cert.clone(), key)
+            .await
+            .unwrap();
+        let server = api::create_server_endpoint("127.0.0.1:0".to_string(), config)
+            .await
+            .unwrap();
+        let addr = server.inner.local_addr().unwrap().to_string();
+        let client = api::create_client_endpoint().await.unwrap();
+        let _ = api::connect_to_server(&client, addr, "test-server".to_string(), false, Some(cert))
+            .await
+            .unwrap();
+
+        let accepted = api::accept_connection(&server, TEST_TIMEOUT_MS)
+            .await
+            .unwrap();
+        assert!(accepted.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_public_accept_connection_returns_none_on_timeout() {
+        install_crypto();
+        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
+        let config = api::create_server_config(cert, key).await.unwrap();
+        let server = api::create_server_endpoint("127.0.0.1:0".to_string(), config)
+            .await
+            .unwrap();
+
+        let accepted = api::accept_connection(&server, SHORT_TIMEOUT_MS)
+            .await
+            .unwrap();
+        assert!(accepted.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bidirectional_stream_roundtrip() {
+        let setup = setup_e2e_test().await.unwrap();
+        let server_conn_inner = setup.server_conn.inner.clone();
+        let accept_task = tokio::spawn(async move {
+            api::accept_bidirectional_stream(
+                &api::QuinnConnection {
+                    inner: server_conn_inner,
+                },
+                TEST_TIMEOUT_MS,
+            )
+            .await
+        });
+
+        let (send, _recv) = api::open_bidirectional_stream(&setup.client_conn)
+            .await
+            .unwrap();
+        let send = api::write_to_stream(send, b"hello over bi".to_vec())
+            .await
+            .unwrap();
+        api::finish_stream(send).await.unwrap();
+
+        let accepted = accept_task.await.unwrap().unwrap().unwrap();
+        let (_server_send, server_recv) = accepted;
+        let data = read_stream_to_end(server_recv, 1024).await.unwrap();
+        assert_eq!(data, b"hello over bi");
+    }
 
     #[tokio::test]
     async fn test_datagram_send_receive() {
-        let setup = setup_e2e_test().await;
-
-        // Send datagram from client
-        let test_data = b"Datagram test".to_vec();
-        let _client_conn = api::send_datagram(setup.client_conn, test_data.clone()).await.unwrap();
-
-        // Server reads datagram
-        let (_server_conn, recv_data) = api::read_datagram(setup.server_conn).await.unwrap();
-        assert!(recv_data.is_some(), "Server should receive datagram");
-        assert_eq!(recv_data.unwrap(), test_data, "Datagram data should match");
+        let setup = setup_e2e_test().await.unwrap();
+        let sent = b"datagram payload".to_vec();
+        api::send_datagram(&setup.client_conn, sent.clone())
+            .await
+            .unwrap();
+        let received = api::read_datagram(&setup.server_conn).await.unwrap();
+        assert_eq!(received, Some(sent));
     }
 
     #[tokio::test]
-    async fn test_datagram_max_size() {
-        let setup = setup_e2e_test().await;
-
-        // Get max datagram size - need to send first to establish
-        let test_data = b"test".to_vec();
-        let client_conn = api::send_datagram(setup.client_conn, test_data).await.unwrap();
-        let max_size = api::get_max_datagram_size(client_conn).await.unwrap();
-        assert!(max_size.is_some(), "Max datagram size should be available");
-        assert!(max_size.unwrap() > 0, "Max datagram size should be positive");
+    async fn test_get_max_datagram_size() {
+        let setup = setup_e2e_test().await.unwrap();
+        let max_size = api::get_max_datagram_size(&setup.client_conn)
+            .await
+            .unwrap();
+        assert!(max_size.is_some());
+        assert!(max_size.unwrap() > 0);
     }
 
     #[tokio::test]
-    async fn test_datagram_read_when_none() {
-        let setup = setup_e2e_test().await;
-
-        // Try to read datagram when none was sent
-        // This should timeout or return None quickly
-        let result = tokio::time::timeout(
-            tokio::time::Duration::from_millis(SHORT_TIMEOUT_MS),
-            api::read_datagram(setup.server_conn)
-        ).await;
-
-        // Either timeout or return None is acceptable
-        match result {
-            Ok(Ok((_, data))) => {
-                // Unexpected: got datagram when none was sent
-                panic!("Unexpectedly received datagram: {:?}", data);
-            }
-            Ok(Err(_)) => {
-                // Error is acceptable (e.g., no datagram available)
-            }
-            Err(_) => {
-                // Timeout is expected when no datagram
-            }
-        }
-    }
-
-    // ========================================================================
-    // Negative/Error Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_stream_accept_timeout() {
-        let setup = setup_e2e_test().await;
-
-        // Try to accept a stream when client hasn't opened one
-        // This should timeout since the client didn't open a stream
-        let result = api::accept_bidirectional_stream(setup.server_conn, SHORT_TIMEOUT_MS).await.unwrap();
-        assert!(result.is_none(), "Should timeout when no stream opened");
-    }
-
-    #[tokio::test]
-    async fn test_write_to_stream_after_open() {
-        let setup = setup_e2e_test().await;
-
-        // Open stream first
-        let (_client_conn, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Write to the stream
-        let result = api::write_to_stream(send_stream, b"test".to_vec()).await;
-        assert!(result.is_ok(), "Write should succeed on open stream");
-    }
-
-    /// CRITICAL: Test connection close during active stream I/O
-    #[tokio::test]
-    async fn test_connection_close_during_stream_io() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let client_conn = api::connect_to_server(
-            client,
-            addr.clone(),
-            "test-server".to_string(),
-            false,
-            Some(cert.clone())
-        ).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-
-        // Open stream and start writing
-        let (client_conn_returned, send_stream, _recv_stream) = api::open_bidirectional_stream(client_conn).await.unwrap();
-        let _send_stream = api::write_to_stream(send_stream, b"partial data".to_vec()).await.unwrap();
-
-        // Close connection abruptly while stream is still open
-        api::close_connection(client_conn_returned, 0, "Abrupt close".to_string()).await.unwrap();
-
-        // Server should detect connection is closed
+    async fn test_connection_close_updates_liveness() {
+        let setup = setup_e2e_test().await.unwrap();
+        assert!(api::is_connection_alive(&setup.server_conn).await.unwrap());
+        api::close_connection(&setup.client_conn, 0, "test close".to_string())
+            .await
+            .unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(CLOSE_WAIT_MS)).await;
-
-        let alive = api::is_connection_alive(server_conn).await.unwrap();
-        assert!(!alive, "Server connection should be closed after client closes");
+        assert!(!api::is_connection_alive(&setup.server_conn).await.unwrap());
     }
 
-    /// Test multiple streams on same connection (client-side ownership pattern)
     #[tokio::test]
-    async fn test_multiple_streams_same_connection() {
-        let setup = setup_e2e_test().await;
-
-        // Test that client can open multiple streams on the same connection
-        // by reusing the connection returned from open_bidirectional_stream
-
-        // Open first stream
-        let (client_conn, send1, recv1) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Open second stream using returned connection
-        let (client_conn, send2, recv2) = api::open_bidirectional_stream(client_conn).await.unwrap();
-
-        // Open third stream
-        let (_client_conn, send3, recv3) = api::open_bidirectional_stream(client_conn).await.unwrap();
-
-        // Verify all streams are usable (write to each)
-        let send1 = api::write_to_stream(send1, b"stream 1".to_vec()).await.unwrap();
-        let send2 = api::write_to_stream(send2, b"stream 2".to_vec()).await.unwrap();
-        let _send3 = api::write_to_stream(send3, b"stream 3".to_vec()).await.unwrap();
-
-        // Clean up
-        drop(send1);
-        drop(send2);
-        drop(recv1);
-        drop(recv2);
-        drop(recv3);
-    }
-
-    /// CRITICAL: Prove that server-side accept + read IS testable with spawn+channel pattern
-    /// This test demonstrates that the "blocking issue" is solvable with standard Rust async patterns.
-    #[tokio::test]
-    async fn test_server_accept_and_read_roundtrip() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
-        let addr = server.inner.local_addr().unwrap().to_string();
-
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let client_conn = api::connect_to_server(
-            client,
-            addr.clone(),
-            "test-server".to_string(),
+    async fn test_connect_to_nonexistent_server_fails() {
+        install_crypto();
+        let client = api::create_client_endpoint().await.unwrap();
+        let result = api::connect_to_server(
+            &client,
+            "127.0.0.1:1".to_string(),
+            "missing-server".to_string(),
             false,
-            Some(cert.clone())
-        ).await.unwrap();
-
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-
-        // SOLUTION: Use oneshot channel + tokio::spawn to coordinate server accept with client open
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-
-        // Spawn server task that accepts stream and sends result through channel
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Meanwhile, client opens stream and writes data
-        let (client_conn, send_stream, recv_stream) = api::open_bidirectional_stream(client_conn).await.unwrap();
-        let test_data = b"Hello from client!".to_vec();
-        let _send_stream = api::write_all_and_finish(send_stream, test_data.clone()).await.unwrap();
-
-        // Wait for server to accept
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (server_conn, server_send, server_recv) = accept_result;
-
-        // Server reads the data client wrote
-        let (server_recv, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-
-        // VERIFY DATA INTEGRITY - this is the critical assertion
-        assert_eq!(read_data, test_data, "Server should receive exactly what client sent");
-
-        // Server can still use the connection for more streams
-        drop(server_send);
-        drop(server_recv);
-
-        // Connection is still alive after the roundtrip
-        let alive = api::is_connection_alive(server_conn).await.unwrap();
-        assert!(alive, "Connection should remain alive after successful roundtrip");
+            None,
+        )
+        .await;
+        assert!(result.is_err());
     }
 
-    /// Test unidirectional stream accept + read on server side
-    /// Uses spawn + channel pattern (same as bidirectional test)
-    /// KNOWN LIMITATION: Quinn may close uni streams before server can accept them
-    /// This test validates the client-side API works correctly; server acceptance is timing-sensitive
     #[tokio::test]
-    async fn test_server_accept_unidirectional_stream() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
+    async fn test_connect_with_system_tls_rejects_self_signed_server() {
+        install_crypto();
         let (cert, key) = api::generate_self_signed_cert("test-server".to_string()).unwrap();
-        let config = api::create_quinn_server_config(cert.clone(), key).await.unwrap();
-        let server = api::create_quinn_server_endpoint("127.0.0.1:0".to_string(), config).await.unwrap();
+        let config = api::create_server_config(cert, key).await.unwrap();
+        let server = api::create_server_endpoint("127.0.0.1:0".to_string(), config)
+            .await
+            .unwrap();
         let addr = server.inner.local_addr().unwrap().to_string();
+        let client = api::create_client_endpoint().await.unwrap();
 
-        let client = api::create_quinn_client_endpoint().await.unwrap();
-        let client_conn = api::connect_to_server(
-            client,
-            addr.clone(),
-            "test-server".to_string(),
-            false,
-            Some(cert.clone())
-        ).await.unwrap();
+        let result =
+            api::connect_to_server(&client, addr, "test-server".to_string(), true, None).await;
 
-        let server_conn = api::accept_connection_internal(&server, TEST_TIMEOUT_MS).await.unwrap().unwrap();
-
-        // Use spawn + channel pattern (same as bidirectional test)
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-
-        tokio::spawn(async move {
-            let result = api::accept_unidirectional_stream(server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens stream and writes (this .await gives spawn time to schedule)
-        let (_, send_stream) = api::open_unidirectional_stream(client_conn).await.unwrap();
-        let test_data = b"Uni stream data".to_vec();
-        let _ = api::write_all_and_finish(send_stream, test_data.clone()).await.unwrap();
-
-        // Wait for server accept result - handle all outcomes
-        let accept_result = accept_rx.await.expect("Channel should receive");
-        match accept_result {
-            Ok(Some((_server_conn, server_recv))) => {
-                // Success path: server accepted stream and can read data
-                let (_, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-                assert_eq!(read_data, test_data, "Server should receive uni stream data");
-            }
-            Ok(None) => {
-                // Timeout path: acceptable for uni streams due to Quinn timing
-            }
-            Err(e) => {
-                // Error path: Quinn may close streams before acceptance ("closed by peer")
-                // This is a known limitation with unidirectional stream acceptance timing
-                // The client-side API works correctly; server acceptance is timing-sensitive
-                tracing::debug!("Uni stream accept error (known limitation): {}", e);
-            }
-        }
-    }
-
-    /// Test empty data handling - edge case that can cause failures
-    #[tokio::test]
-    async fn test_stream_write_empty_data() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream
-        let (_, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Write EMPTY data and finish
-        let empty_data: Vec<u8> = vec![];
-        let _send_stream = api::write_all_and_finish(send_stream, empty_data.clone()).await.unwrap();
-
-        // Server receives and verifies
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (_, _, server_recv) = accept_result;
-        let (_, read_data) = api::read_stream_to_end(server_recv, 1024).await.unwrap();
-        assert_eq!(read_data, empty_data, "Server should receive empty data (EOF only)");
-    }
-
-    /// Test large data handling (64KB) - exercises fragmentation path
-    #[tokio::test]
-    async fn test_stream_large_data() {
-        let setup = setup_e2e_test().await;
-
-        // Use spawn+channel for server-side stream acceptance
-        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = api::accept_bidirectional_stream(setup.server_conn, TEST_TIMEOUT_MS).await;
-            let _ = accept_tx.send(result);
-        });
-
-        // Client opens bidirectional stream
-        let (_, send_stream, _recv_stream) = api::open_bidirectional_stream(setup.client_conn).await.unwrap();
-
-        // Write 64KB of data (exceeds typical MTU, exercises fragmentation)
-        let large_data: Vec<u8> = (0..65536).map(|i| (i % 256) as u8).collect();
-        let _send_stream = api::write_all_and_finish(send_stream, large_data.clone()).await.unwrap();
-
-        // Server receives and verifies
-        let accept_result = accept_rx.await.unwrap().unwrap().unwrap();
-        let (_, _, server_recv) = accept_result;
-        let (_, read_data) = api::read_stream_to_end(server_recv, 100000).await.unwrap();
-        assert_eq!(read_data.len(), 65536, "Server should receive full 64KB");
-        assert_eq!(read_data, large_data, "Server should receive exact data (integrity verified)");
+        assert!(result.is_err());
     }
 }

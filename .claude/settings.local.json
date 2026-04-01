@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__plugin_context7_context7__resolve-library-id",
+      "mcp__plugin_context7_context7__query-docs",
+      "Skill(plan-ceo-review)",
+      "Bash(git checkout:*)",
+      "Skill(ship)",
+      "Bash(cargo check:*)",
+      "Bash(git remote:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git reset:*)",
+      "Bash(cargo --version)",
+      "Bash(rustc --version)",
+      "Read(//home/buji/.cargo/bin/**)",
+      "Bash(/home/buji/.cargo/bin/cargo --version)",
+      "Bash(/home/buji/.cargo/bin/rustc --version)",
+      "Bash(/home/buji/.cargo/bin/rustup --version)",
+      "Bash(echo $PATH)",
+      "Bash(export PATH=\"$HOME/.cargo/bin:$PATH\")",
+      "Bash(rustup show:*)",
+      "Bash(~/.cargo/bin/cargo test:*)"
+    ]
+  }
+}

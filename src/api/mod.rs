@@ -1,12 +1,10 @@
 // API module for Flutter Rust Bridge
 // All public functions here will be exposed to Dart
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use flutter_rust_bridge::frb;
-use crate::frb_generated::StreamSink;
 use quinn::{
-    Connection, Endpoint, RecvStream, SendStream,
-    VarInt,
+    Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStream, VarInt, WriteError,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,8 +17,6 @@ pub struct QuinnEndpoint {
     pub(crate) inner: Endpoint,
     #[frb(ignore)]
     pub(crate) accept_receiver: Option<Arc<Mutex<mpsc::Receiver<Connection>>>>,
-    #[frb(ignore)]
-    pub(crate) backpressure_receiver: Option<Arc<Mutex<Option<mpsc::Receiver<String>>>>>,
 }
 
 #[frb(opaque)]
@@ -53,7 +49,7 @@ pub struct QuinnServerConfig {
 
 /// Create server config with TLS certificate (DER format)
 #[frb]
-pub async fn create_quinn_server_config(
+pub async fn create_server_config(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
 ) -> Result<QuinnServerConfig> {
@@ -74,7 +70,9 @@ pub async fn create_quinn_server_config(
     let server_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
         .context("Failed to create QUIC server config")?;
 
-    Ok(QuinnServerConfig { inner: Arc::new(server_config) })
+    Ok(QuinnServerConfig {
+        inner: Arc::new(server_config),
+    })
 }
 
 // ============================================================================
@@ -83,50 +81,43 @@ pub async fn create_quinn_server_config(
 
 /// Create a QUIC server endpoint that can accept connections
 #[frb]
-pub async fn create_quinn_server_endpoint(
+pub async fn create_server_endpoint(
     addr: String,
     config: QuinnServerConfig,
 ) -> Result<QuinnEndpoint> {
-    let socket_addr: SocketAddr = addr.parse()
-        .context("Invalid server address")?;
+    let socket_addr: SocketAddr = addr.parse().context("Invalid server address")?;
 
     let server_config = quinn::ServerConfig::with_crypto(config.inner);
-    let endpoint = Endpoint::server(server_config, socket_addr)
-        .context("Failed to create server endpoint")?;
+    let endpoint =
+        Endpoint::server(server_config, socket_addr).context("Failed to create server endpoint")?;
 
     // Use bounded channel with capacity 32 to prevent OOM under connection flood
     let (tx, rx) = mpsc::channel::<Connection>(32);
     let accept_receiver = Arc::new(Mutex::new(rx));
-
-    // Create a separate channel to emit backpressure errors to stream consumers
-    let (backpressure_tx, mut backpressure_rx) = mpsc::channel::<String>(32);
 
     let accept_endpoint = endpoint.clone();
     tokio::spawn(async move {
         loop {
             match accept_endpoint.accept().await {
                 Some(conn) => {
-                    match conn.await {
-                        Ok(new_conn) => {
-                            // Use try_send to avoid blocking the accept loop
-                            // If channel is full, we emit a backpressure error instead of silent drop
-                            match tx.try_send(new_conn) {
+                    let tx_clone = tx.clone();
+
+                    tokio::spawn(async move {
+                        match conn.await {
+                            Ok(new_conn) => match tx_clone.try_send(new_conn) {
                                 Ok(_) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
-                                    // Emit backpressure error so stream consumers know a connection was dropped
-                                    let _ = backpressure_tx.send("Connection dropped due to backpressure (channel full)".to_string()).await;
-                                    tracing::warn!("Accept queue full (32 connections pending), emitting backpressure error");
+                                    tracing::warn!("Accept queue full (32 connections pending), dropping connection");
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                     tracing::debug!("Accept channel closed");
-                                    break;
                                 }
+                            },
+                            Err(e) => {
+                                tracing::debug!("Connection error: {}", e);
                             }
                         }
-                        Err(e) => {
-                            tracing::debug!("Connection error: {}", e);
-                        }
-                    }
+                    });
                 }
                 None => {
                     tracing::debug!("Endpoint closed");
@@ -136,104 +127,44 @@ pub async fn create_quinn_server_endpoint(
         }
     });
 
-    // Store backpressure receiver in endpoint for use by create_connection_stream
-    let backpressure_receiver = Arc::new(Mutex::new(Some(backpressure_rx)));
-
     Ok(QuinnEndpoint {
         inner: endpoint,
         accept_receiver: Some(accept_receiver),
-        backpressure_receiver: Some(backpressure_receiver),
     })
 }
 
 /// Accept an incoming connection (SERVER SIDE)
-/// Returns (endpoint, connection) tuple - endpoint returned for reuse
-/// Returns error on timeout or if no connection available
+/// Returns Ok(Some(connection)) when a connection is accepted
+/// Returns Ok(None) on timeout
+/// Returns Err if no connection can ever be accepted on this endpoint
 #[frb]
 pub async fn accept_connection(
-    endpoint: QuinnEndpoint,
+    endpoint: &QuinnEndpoint,
     timeout_ms: u64,
-) -> Result<(QuinnEndpoint, QuinnConnection)> {
+) -> Result<Option<(QuinnConnection, String, u64)>> {
     let receiver_opt = endpoint.accept_receiver.clone();
 
     match receiver_opt {
         Some(receiver) => {
             let mut rx = receiver.lock().await;
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                rx.recv()
-            ).await;
+            let result =
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx.recv()).await;
 
             match result {
-                Ok(Some(conn)) => Ok((endpoint, QuinnConnection { inner: conn })),
+                Ok(Some(conn)) => {
+                    let remote_address = conn.remote_address().to_string();
+                    let connection_id = conn.stable_id() as u64;
+                    Ok(Some((
+                        QuinnConnection { inner: conn },
+                        remote_address,
+                        connection_id,
+                    )))
+                }
                 Ok(None) => bail!("Accept channel closed"),
-                Err(_) => bail!("Accept timeout after {}ms", timeout_ms),
+                Err(_) => Ok(None),
             }
         }
         None => {
-            bail!("No accept channel configured for this endpoint (client endpoints don't accept connections)");
-        }
-    }
-}
-
-/// Create a Stream that emits incoming connections
-/// This provides a reactive alternative to polling with accept_connection()
-///
-/// The stream will:
-/// - Emit each new connection as it's accepted
-/// - Emit an error when a connection is dropped due to backpressure (channel full)
-/// - Complete when the endpoint is closed
-#[frb]
-pub fn create_connection_stream(
-    endpoint: QuinnEndpoint,
-    sink: StreamSink<QuinnConnection>,
-) -> Result<()> {
-    let receiver_opt = endpoint.accept_receiver.clone();
-    let backpressure_opt = endpoint.backpressure_receiver.clone();
-
-    match (receiver_opt, backpressure_opt) {
-        (Some(receiver), Some(backpressure)) => {
-            tokio::spawn(async move {
-                let mut rx = receiver.lock().await;
-                let mut backpressure_guard = backpressure.lock().await;
-                let mut backpressure_rx = backpressure_guard.take();
-                let sink = sink;
-
-                // Use tokio::select! in a loop to handle both connections and backpressure
-                loop {
-                    tokio::select! {
-                        // Primary: forward connections to stream
-                        conn = rx.recv() => {
-                            match conn {
-                                Some(new_conn) => {
-                                    if let Err(e) = sink.add(QuinnConnection { inner: new_conn }) {
-                                        tracing::debug!("Stream consumer dropped: {}", e);
-                                        break;
-                                    }
-                                }
-                                None => {
-                                    // Channel closed, end the stream
-                                    break;
-                                }
-                            }
-                        }
-                        // Secondary: emit backpressure errors (non-blocking)
-                        Some(error_msg) = async {
-                            if let Some(ref mut rx) = backpressure_rx {
-                                rx.recv().await
-                            } else {
-                                None
-                            }
-                        } => {
-                            // Emit error for dropped connection (but continue processing)
-                            let _ = sink.add_error(anyhow::anyhow!("{}", error_msg));
-                        }
-                    }
-                }
-            });
-            Ok(())
-        }
-        _ => {
             bail!("No accept channel configured for this endpoint (client endpoints don't accept connections)");
         }
     }
@@ -248,10 +179,8 @@ pub async fn accept_connection_internal(
     match &endpoint.accept_receiver {
         Some(receiver) => {
             let mut rx = receiver.lock().await;
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                rx.recv()
-            ).await;
+            let result =
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx.recv()).await;
 
             match result {
                 Ok(Some(conn)) => Ok(Some(QuinnConnection { inner: conn })),
@@ -271,72 +200,98 @@ pub async fn accept_connection_internal(
 
 /// Create a QUIC client endpoint
 #[frb]
-pub async fn create_quinn_client_endpoint() -> Result<QuinnEndpoint> {
+pub async fn create_client_endpoint() -> Result<QuinnEndpoint> {
     let endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
         .context("Failed to create client endpoint")?;
 
     Ok(QuinnEndpoint {
         inner: endpoint,
         accept_receiver: None,
-        backpressure_receiver: None,
     })
+}
+
+fn create_client_tls_config(
+    verify_certificates: bool,
+    pinned_cert_der: Option<Vec<u8>>,
+) -> Result<rustls::ClientConfig> {
+    if verify_certificates {
+        if let Some(pinned_cert) = pinned_cert_der {
+            let verifier = crate::PinnedCertVerifier::new(pinned_cert);
+            return Ok(rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth());
+        }
+
+        let native_certs = rustls_native_certs::load_native_certs();
+        let load_errors = native_certs.errors;
+        let native_certs = native_certs.certs;
+        let mut root_cert_store = rustls::RootCertStore::empty();
+        let (added, ignored) = root_cert_store.add_parsable_certificates(native_certs);
+
+        if added == 0 {
+            if !load_errors.is_empty() {
+                let joined = load_errors
+                    .into_iter()
+                    .map(|error| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                bail!("Failed to load system root certificates: {}", joined);
+            }
+            if ignored == 0 {
+                bail!("No system root certificates were loaded");
+            }
+            bail!("No valid system root certificates were loaded");
+        }
+
+        return Ok(rustls::ClientConfig::builder()
+            .with_root_certificates(root_cert_store)
+            .with_no_client_auth());
+    }
+
+    Ok(rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::InsecureVerifier))
+        .with_no_client_auth())
 }
 
 /// Connect to a server with optional certificate verification
 #[frb]
 pub async fn connect_to_server(
-    endpoint: QuinnEndpoint,
+    endpoint: &QuinnEndpoint,
     addr: String,
     server_name: String,
     verify_certificates: bool,
     pinned_cert_der: Option<Vec<u8>>,
-) -> Result<QuinnConnection> {
+) -> Result<(QuinnConnection, String, u64)> {
     // Ensure crypto provider is installed (required for rustls 0.23+)
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let socket_addr: SocketAddr = addr.parse()
-        .context("Invalid server address")?;
-
-    let tls_config = if verify_certificates {
-        if let Some(pinned_cert) = pinned_cert_der {
-            let verifier = crate::PinnedCertVerifier::new(pinned_cert);
-            rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
-                .with_no_client_auth()
-        } else {
-            let root_cert_store = rustls::RootCertStore::empty();
-            rustls::ClientConfig::builder()
-                .with_root_certificates(root_cert_store)
-                .with_no_client_auth()
-        }
-    } else {
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::InsecureVerifier))
-            .with_no_client_auth()
-    };
+    let socket_addr: SocketAddr = addr.parse().context("Invalid server address")?;
+    let tls_config = create_client_tls_config(verify_certificates, pinned_cert_der)?;
 
     let client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
         .context("Failed to create QUIC client config")?;
 
-    let connection = endpoint.inner
-        .connect_with(quinn::ClientConfig::new(Arc::new(client_config)), socket_addr, &server_name)
+    let connection = endpoint
+        .inner
+        .connect_with(
+            quinn::ClientConfig::new(Arc::new(client_config)),
+            socket_addr,
+            &server_name,
+        )
         .context("Failed to initiate connection")?
         .await
         .context("Connection failed")?;
 
-    Ok(QuinnConnection { inner: connection })
-}
+    let remote_address = connection.remote_address().to_string();
+    let connection_id = connection.stable_id() as u64;
 
-/// Connect to a server (legacy API with insecure defaults)
-#[frb]
-pub async fn connect_to_server_insecure(
-    endpoint: QuinnEndpoint,
-    addr: String,
-    server_name: String,
-) -> Result<QuinnConnection> {
-    connect_to_server(endpoint, addr, server_name, false, None).await
+    Ok((
+        QuinnConnection { inner: connection },
+        remote_address,
+        connection_id,
+    ))
 }
 
 // ============================================================================
@@ -346,13 +301,15 @@ pub async fn connect_to_server_insecure(
 /// Open a bidirectional stream
 #[frb]
 pub async fn open_bidirectional_stream(
-    connection: QuinnConnection,
-) -> Result<(QuinnConnection, QuinnSendStream, QuinnRecvStream)> {
-    let (send, recv) = connection.inner.open_bi().await
+    connection: &QuinnConnection,
+) -> Result<(QuinnSendStream, QuinnRecvStream)> {
+    let (send, recv) = connection
+        .inner
+        .open_bi()
+        .await
         .context("Failed to open bidirectional stream")?;
 
     Ok((
-        connection,
         QuinnSendStream { inner: send },
         QuinnRecvStream { inner: recv },
     ))
@@ -360,13 +317,14 @@ pub async fn open_bidirectional_stream(
 
 /// Open a unidirectional stream
 #[frb]
-pub async fn open_unidirectional_stream(
-    connection: QuinnConnection,
-) -> Result<(QuinnConnection, QuinnSendStream)> {
-    let send = connection.inner.open_uni().await
+pub async fn open_unidirectional_stream(connection: &QuinnConnection) -> Result<QuinnSendStream> {
+    let send = connection
+        .inner
+        .open_uni()
+        .await
         .context("Failed to open unidirectional stream")?;
 
-    Ok((connection, QuinnSendStream { inner: send }))
+    Ok(QuinnSendStream { inner: send })
 }
 
 /// Accept a bidirectional stream (SERVER SIDE)
@@ -374,17 +332,17 @@ pub async fn open_unidirectional_stream(
 /// This distinguishes timeout from actual errors so caller can handle appropriately
 #[frb]
 pub async fn accept_bidirectional_stream(
-    connection: QuinnConnection,
+    connection: &QuinnConnection,
     timeout_ms: u64,
-) -> Result<Option<(QuinnConnection, QuinnSendStream, QuinnRecvStream)>> {
+) -> Result<Option<(QuinnSendStream, QuinnRecvStream)>> {
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        connection.inner.accept_bi()
-    ).await;
+        connection.inner.accept_bi(),
+    )
+    .await;
 
     match result {
         Ok(Ok((send, recv))) => Ok(Some((
-            connection,
             QuinnSendStream { inner: send },
             QuinnRecvStream { inner: recv },
         ))),
@@ -400,19 +358,17 @@ pub async fn accept_bidirectional_stream(
 /// Returns Ok(Some(...)) if stream accepted, Ok(None) on timeout, Err on failures
 #[frb]
 pub async fn accept_unidirectional_stream(
-    connection: QuinnConnection,
+    connection: &QuinnConnection,
     timeout_ms: u64,
-) -> Result<Option<(QuinnConnection, QuinnRecvStream)>> {
+) -> Result<Option<QuinnRecvStream>> {
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        connection.inner.accept_uni()
-    ).await;
+        connection.inner.accept_uni(),
+    )
+    .await;
 
     match result {
-        Ok(Ok(recv)) => Ok(Some((
-            connection,
-            QuinnRecvStream { inner: recv },
-        ))),
+        Ok(Ok(recv)) => Ok(Some(QuinnRecvStream { inner: recv })),
         Ok(Err(e)) => {
             // Actual stream acceptance error - propagate it
             bail!("Failed to accept unidirectional stream: {}", e)
@@ -431,34 +387,42 @@ pub async fn write_to_stream(
     mut stream: QuinnSendStream,
     data: Vec<u8>,
 ) -> Result<QuinnSendStream> {
-    stream.inner.write_all(&data).await
-        .context("Failed to write to stream")?;
-    Ok(stream)
-}
-
-/// Write all data and finish the stream
-#[frb]
-pub async fn write_all_and_finish(
-    mut stream: QuinnSendStream,
-    data: Vec<u8>,
-) -> Result<()> {
-    stream.inner.write_all(&data).await
-        .context("Failed to write to stream")?;
-    stream.inner.finish()
-        .context("Failed to finish stream")?;
-    Ok(())
+    match stream.inner.write_all(&data).await {
+        Ok(()) => Ok(stream),
+        Err(WriteError::Stopped(error_code)) => {
+            bail!("quic_send_stopped:{}", error_code.into_inner())
+        }
+        Err(WriteError::ConnectionLost(error)) => {
+            bail!(
+                "quic_connection_lost:{}:{}",
+                connection_loss_kind(&error),
+                error
+            )
+        }
+        Err(WriteError::ClosedStream) => bail!("quic_send_closed_stream"),
+        Err(WriteError::ZeroRttRejected) => bail!("quic_send_zero_rtt_rejected"),
+    }
 }
 
 /// Finish a send stream (half-close)
 #[frb]
 pub async fn finish_stream(mut stream: QuinnSendStream) -> Result<()> {
-    stream.inner.finish()
-        .context("Failed to finish stream")?;
+    stream.inner.finish().context("Failed to finish stream")?;
+    Ok(())
+}
+
+/// Reset a send stream immediately
+#[frb]
+pub async fn reset_send_stream(mut stream: QuinnSendStream, error_code: u32) -> Result<()> {
+    stream
+        .inner
+        .reset(VarInt::from_u32(error_code))
+        .context("Failed to reset send stream")?;
     Ok(())
 }
 
 /// Read data from a receive stream
-/// Returns (stream, Option<data>) - None indicates stream ended cleanly
+/// Returns Option<data> - None indicates stream ended cleanly
 /// Errors are propagated so caller can distinguish EOF from failures
 #[frb]
 pub async fn read_from_stream(
@@ -473,54 +437,42 @@ pub async fn read_from_stream(
             Ok((stream, Some(buf)))
         }
         Ok(None) => Ok((stream, None)), // Clean EOF
-        Err(e) => {
-            // Propagate actual error - don't swallow connection failures
-            Err(e).context("Failed to read from stream")
+        Err(ReadError::Reset(error_code)) => {
+            bail!("quic_recv_reset:{}", error_code.into_inner())
         }
+        Err(ReadError::ConnectionLost(error)) => {
+            bail!(
+                "quic_connection_lost:{}:{}",
+                connection_loss_kind(&error),
+                error
+            )
+        }
+        Err(ReadError::ClosedStream) => bail!("quic_recv_closed_stream"),
+        Err(ReadError::IllegalOrderedRead) => bail!("quic_recv_illegal_ordered_read"),
+        Err(ReadError::ZeroRttRejected) => bail!("quic_recv_zero_rtt_rejected"),
     }
-}
-
-/// Read all data from a stream until end
-#[frb]
-pub async fn read_stream_to_end(
-    mut stream: QuinnRecvStream,
-    max_len: u64,
-) -> Result<(QuinnRecvStream, Vec<u8>)> {
-    let data = stream.inner.read_to_end(max_len as usize).await
-        .context("Failed to read stream to end")?;
-    Ok((stream, data))
 }
 
 // ============================================================================
 // Connection Info
 // ============================================================================
 
-/// Get the remote address of a connection
-#[frb]
-pub async fn get_remote_address(connection: QuinnConnection) -> Result<String> {
-    Ok(connection.inner.remote_address().to_string())
-}
-
-/// Get the stable ID of a connection
-#[frb]
-pub async fn get_connection_id(connection: QuinnConnection) -> Result<u64> {
-    Ok(connection.inner.stable_id() as u64)
-}
-
 /// Close a connection
 #[frb]
 pub async fn close_connection(
-    connection: QuinnConnection,
+    connection: &QuinnConnection,
     error_code: u32,
     reason: String,
 ) -> Result<()> {
-    connection.inner.close(VarInt::from_u32(error_code), reason.as_bytes());
+    connection
+        .inner
+        .close(VarInt::from_u32(error_code), reason.as_bytes());
     Ok(())
 }
 
 /// Check if connection is still alive
 #[frb]
-pub async fn is_connection_alive(connection: QuinnConnection) -> Result<bool> {
+pub async fn is_connection_alive(connection: &QuinnConnection) -> Result<bool> {
     match connection.inner.close_reason() {
         Some(_) => Ok(false),
         None => Ok(true),
@@ -533,38 +485,35 @@ pub async fn is_connection_alive(connection: QuinnConnection) -> Result<bool> {
 
 /// Send an unreliable datagram
 #[frb]
-pub async fn send_datagram(
-    connection: QuinnConnection,
-    data: Vec<u8>,
-) -> Result<QuinnConnection> {
+pub async fn send_datagram(connection: &QuinnConnection, data: Vec<u8>) -> Result<()> {
     use bytes::Bytes;
-    connection.inner.send_datagram(Bytes::from(data))
+    connection
+        .inner
+        .send_datagram(Bytes::from(data))
         .context("Failed to send datagram")?;
-    Ok(connection)
+    Ok(())
 }
 
 /// Read an unreliable datagram
-/// Returns (connection, Option<data>) - connection returned for reuse
+/// Returns received data
 #[frb]
-pub async fn read_datagram(
-    connection: QuinnConnection,
-) -> Result<(QuinnConnection, Option<Vec<u8>>)> {
-    match connection.inner.read_datagram().await {
-        Ok(data) => Ok((connection, Some(data.to_vec()))),
-        Err(e) => {
-            // Check if this is a "no datagram available" vs actual error
-            if e.to_string().contains("no datagram") {
-                Ok((connection, None))
-            } else {
-                bail!("Failed to read datagram: {}", e);
-            }
+pub async fn read_datagram(connection: &QuinnConnection) -> Result<Option<Vec<u8>>> {
+    let data = match connection.inner.read_datagram().await {
+        Ok(data) => data,
+        Err(error) => {
+            bail!(
+                "quic_connection_lost:{}:{}",
+                connection_loss_kind(&error),
+                error
+            )
         }
-    }
+    };
+    Ok(Some(data.to_vec()))
 }
 
 /// Get maximum datagram size
 #[frb]
-pub async fn get_max_datagram_size(connection: QuinnConnection) -> Result<Option<u64>> {
+pub async fn get_max_datagram_size(connection: &QuinnConnection) -> Result<Option<u64>> {
     Ok(connection.inner.max_datagram_size().map(|v| v as u64))
 }
 
@@ -583,11 +532,25 @@ pub fn generate_self_signed_cert(common_name: String) -> Result<(Vec<u8>, Vec<u8
     params.distinguished_name = dn;
 
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let cert = params.self_signed(&key_pair)
+    let cert = params
+        .self_signed(&key_pair)
         .context("Failed to generate certificate")?;
 
     let cert_der = cert.der().to_vec();
     let key_der = key_pair.serialize_der();
 
     Ok((cert_der, key_der))
+}
+
+fn connection_loss_kind(error: &ConnectionError) -> &'static str {
+    match error {
+        ConnectionError::VersionMismatch => "version_mismatch",
+        ConnectionError::TransportError(_) => "transport_error",
+        ConnectionError::ConnectionClosed(_) => "connection_closed",
+        ConnectionError::ApplicationClosed(_) => "application_closed",
+        ConnectionError::Reset => "reset",
+        ConnectionError::TimedOut => "timed_out",
+        ConnectionError::LocallyClosed => "locally_closed",
+        ConnectionError::CidsExhausted => "cids_exhausted",
+    }
 }
