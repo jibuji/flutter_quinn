@@ -16,3 +16,19 @@ Thumbs.db
 *.so
 *.a
 *.rlib
+build/
+
+# Dart
+.dart_tool/
+*.dart.js
+*.js_
+*.js.deps
+*.js.map
+
+# Flutter
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+*.lock
