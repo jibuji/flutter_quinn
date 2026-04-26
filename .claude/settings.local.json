@@ -24,7 +24,15 @@
       "Bash(gh repo *)",
       "Bash(gh auth *)",
       "Bash(git push *)",
-      "Bash(git status *)"
+      "Bash(git status *)",
+      "Bash(git rm *)",
+      "Bash(grep -E '^[0-9a-f]{7}$')",
+      "Bash(git filter-branch *)",
+      "Bash(git stash *)",
+      "Bash(FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch --force --index-filter 'git rm -rf --cached --ignore-unmatch target/' --prune-empty -- --all)",
+      "Bash(rm -rf .git/refs/original/)",
+      "Bash(git reflog *)",
+      "Bash(git gc *)"
     ]
   }
 }
