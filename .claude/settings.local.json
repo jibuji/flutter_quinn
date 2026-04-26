@@ -20,7 +20,11 @@
       "Bash(echo $PATH)",
       "Bash(export PATH=\"$HOME/.cargo/bin:$PATH\")",
       "Bash(rustup show:*)",
-      "Bash(~/.cargo/bin/cargo test:*)"
+      "Bash(~/.cargo/bin/cargo test:*)",
+      "Bash(gh repo *)",
+      "Bash(gh auth *)",
+      "Bash(git push *)",
+      "Bash(git status *)"
     ]
   }
 }

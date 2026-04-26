@@ -1,30 +1,15 @@
-// Linux plugin glue for rust_quinn
+// Minimal Linux plugin stub for flutter_rust_bridge v2
+// FRB handles plugin registration through Dart FFI directly
 
-#include <flutter/plugin_registrar_linux.h>
-#include <glib.h>
-
-// Rust FFI declarations
 extern "C" {
+    // FRB generated entry point
     void rust_quinn_init(void);
-}
 
-class RustQuinnPlugin : public flutter::Plugin {
-public:
-    static void RegisterWithRegistrar(flutter::PluginRegistrarLinux *registrar) {
-        auto plugin = std::make_unique<RustQuinnPlugin>();
-        registrar->AddPlugin(std::move(plugin));
-
-        // Initialize Rust library
+    // Flutter plugin registration - just calls FRB init
+    __attribute__((visibility("default")))
+    void rust_quinn_plugin_register_with_registrar(void* registrar) {
+        // FRB v2 handles registration through Dart FFI
+        // Just initialize the Rust runtime
         rust_quinn_init();
     }
-
-    RustQuinnPlugin() {}
-    virtual ~RustQuinnPlugin() {}
-};
-
-void rust_quinn_plugin_register_with_registrar(
-    FlutterDesktopPluginRegistrarRef registrar) {
-    RustQuinnPlugin::RegisterWithRegistrar(
-        flutter::PluginRegistrarManager::GetInstance()
-            ->GetRegistrar<flutter::PluginRegistrarLinux>(registrar));
 }

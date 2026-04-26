@@ -1,29 +1,17 @@
-// Windows plugin glue for rust_quinn
+// Minimal Windows plugin stub for flutter_rust_bridge v2
+// FRB handles plugin registration through Dart FFI directly
 
-#include <flutter/plugin_registrar_windows.h>
+#include <windows.h>
 
-// Rust FFI declarations
 extern "C" {
+    // FRB generated entry point
     void rust_quinn_init(void);
-}
 
-class RustQuinnPlugin : public flutter::Plugin {
-public:
-    static void RegisterWithRegistrar(flutter::PluginRegistrarWindows *registrar) {
-        auto plugin = std::make_unique<RustQuinnPlugin>();
-        registrar->AddPlugin(std::move(plugin));
-
-        // Initialize Rust library
+    // Flutter plugin registration - exports for Flutter
+    __declspec(dllexport)
+    void RustQuinnPluginRegisterWithRegistrar(void* registrar) {
+        // FRB v2 handles registration through Dart FFI
+        // Just initialize the Rust runtime
         rust_quinn_init();
     }
-
-    RustQuinnPlugin() {}
-    virtual ~RustQuinnPlugin() {}
-};
-
-void RustQuinnPluginRegisterWithRegistrar(
-    FlutterDesktopPluginRegistrarRef registrar) {
-    RustQuinnPlugin::RegisterWithRegistrar(
-        flutter::PluginRegistrarManager::GetInstance()
-            ->GetRegistrar<flutter::PluginRegistrarWindows>(registrar));
 }
